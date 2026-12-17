@@ -1,11 +1,11 @@
 /**
  * PdfSharedTheme – Rechnungs-Stylesheet: Rechnung (DIN 5008 Form B, hochkant), Verkaufs- und Kaufbericht (quer).
- * Version: 4.7.1
+ * Version: 4.8.0
  *
  * Geschäftsdokumente ohne Chat-Bausteine; setzt pdf-style-core.js voraus.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.7.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.8.0
  */
 (function (global) {
     'use strict';
@@ -34,6 +34,8 @@
     };
     const LOGO_WIDTH = 85;
     const logoNode = (platform, extra = {}) => (LOGOS[resolvePlatform(platform)] ? { svg: LOGOS[resolvePlatform(platform)], width: LOGO_WIDTH, ...extra } : null);
+    // Eigenes neutrales Platzhaltersymbol (Bildrahmen mit Sonne und Bergen), wenn ein Artikel kein Bild hat (Wunsch 16.12.2026)
+    const PLACEHOLDER_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 90"><rect x="6" y="6" width="108" height="78" rx="6" fill="#f3f4f6" stroke="#9ca3af" stroke-width="6"/><circle cx="84" cy="30" r="9" fill="#9ca3af"/><path d="M14 76 L44 40 L66 64 L80 50 L106 76 Z" fill="#9ca3af"/></svg>';
 
     const thinTable = {
         hLineWidth: (i, node) => (i === 0 || i === node.table.body.length ? 0 : 0.5),
@@ -110,9 +112,9 @@
         const s = inv.seller || {};
         const pageWidth = mm(210);
         const footer = `${META_LABELS.EXPORTED_AT} ${inv.exportedAt} mit ${inv.scriptLabel}`;
-        const documentLabel = inv.purchase ? 'Kaufbeleg' : 'Rechnung';
+        const documentLabel = inv.documentLabel || (inv.purchase ? 'Kaufbeleg' : 'Rechnung');
         const idLabel = o.idLabel || 'Bestellnummer';
-        const subject = `${inv.brand}-${documentLabel} \u2022 ${o.idLabel || 'Bestellung'} ${o.orderId || 'n/a'}`;
+        const subject = `${inv.brandPrefix === false ? '' : `${inv.brand}-`}${documentLabel} \u2022 ${o.idLabel || 'Bestellung'} ${o.orderId || 'n/a'}`;
         const logo = logoNode(inv.platform, { absolutePosition: { x: pageWidth - DIN.margins[2] - LOGO_WIDTH, y: DIN.logoTop } });
 
         const returnLine = [s.name, ...(s.lines || [])].filter(Boolean).join(' \u00b7 ');
@@ -128,23 +130,34 @@
             ].filter(Boolean)
         };
 
-        const orderTable = labelValueTable([
+        // Kleinanzeigen (idLabel gesetzt): links Anzeigen-ID, Zahlungsart, Datumsangaben; rechts Dienstleister, Nummer, Versand, Zustellung.
+        // Versandservice und -dienstleister sind dasselbe -> nur eine Zeile. Abholung: „Abholung am“ statt Versand/Zustellung.
+        const paymentRow = ['Zahlungsart', o.paymentMethod ? valueOrLink(o.paymentMethod.label, o.paymentMethod.url) : ''];
+        const orderTable = labelValueTable(o.idLabel ? [
+            [idLabel, valueOrLink(o.orderId, o.orderUrl)],
+            paymentRow,
+            [inv.purchase ? 'Gekauft am' : 'Verkauft am', o.soldDate],
+            ['Bezahlt am', o.paidDate]
+        ] : [
             [idLabel, valueOrLink(o.orderId, o.orderUrl)],
             ...(o.recordNumber ? [['Verkaufsprotokollnr.', o.recordNumber]] : []),
             [inv.purchase ? 'Gekauft am' : 'Verkauft am', o.soldDate],
             ['Bezahlt am', o.paidDate],
-            ['Zahlungsart', o.paymentMethod ? valueOrLink(o.paymentMethod.label, o.paymentMethod.url) : '']
+            paymentRow
         ]);
-        const shippingTable = labelValueTable([
-            ['Versandservice', o.shippingService || 'n/a'],
-            ['Versanddienstleister', o.shippingCarrier],
+        const service = o.shippingService || o.shippingCarrier || 'n/a';
+        const shippingTable = labelValueTable(inv.pickup ? [
+            [o.idLabel ? 'Versanddienstleister' : 'Versandservice', 'n/a'],
+            ['Abholung am', o.shippedDate]
+        ] : [
+            [o.idLabel ? 'Versanddienstleister' : 'Versandservice', service],
             ['Sendungsnummer', valueOrLink(o.trackingId, o.trackingUrl)],
             ['Versand am', o.shippedDate],
             ['Zugestellt am', o.deliveredDate]
         ]);
 
         const items = inv.items || [];
-        const withImages = items.some((it) => it.imageDataUrl);
+        const withImages = items.some((it) => it.imageDataUrl || it.placeholder);
         const head = ['Artikel', 'Stückzahl', 'Artikelpreis', 'Artikelpreis gesamt'].map((t, i) => ({ text: t, bold: true, fontSize: 8.5, alignment: i === 0 ? 'left' : i === 1 ? 'center' : 'right' }));
         const itemRows = items.map((it) => [
             { stack: [{ text: it.title, bold: true }, { text: ['Artikelnummer: ', valueOrLink(it.itemId, it.itemUrl)].flat(), fontSize: 8, color: muted }] },
@@ -154,7 +167,9 @@
         ]);
         if (withImages) {
             head.unshift({ text: '' });
-            items.forEach((it, i) => itemRows[i].unshift(it.imageDataUrl ? { image: it.imageDataUrl, fit: [36, 36], alignment: 'center' } : { text: '' }));
+            items.forEach((it, i) => itemRows[i].unshift(it.imageDataUrl
+                ? { image: it.imageDataUrl, fit: [36, 36], alignment: 'center' }
+                : it.placeholder ? { stack: [{ svg: PLACEHOLDER_SVG, width: 30, alignment: 'center' }, { text: 'kein Bild', fontSize: 6, color: muted, alignment: 'center' }] } : { text: '' }));
         }
 
         const neg = (c) => (c === null || c === undefined ? null : -Math.abs(c));
@@ -196,7 +211,7 @@
             } : null
         ].filter(Boolean);
         return documentShell({
-            title: `${inv.brand}-${documentLabel} ${o.orderId || ''}`,
+            title: `${inv.brandPrefix === false ? '' : `${inv.brand}-`}${documentLabel} ${o.orderId || ''}`,
             subject,
             author: inv.scriptLabel,
             footerNote: footer,

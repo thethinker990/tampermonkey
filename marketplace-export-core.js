@@ -1,19 +1,19 @@
 /**
  * MarketplaceExportCore – gemeinsame Ablauf-Bibliothek für alle Marktplatz-PDF-Exporter.
- * Version: 4.7.1
+ * Version: 4.8.0
  *
  * Verantwortung: Export-Pipeline, IndexedDB (Overrides je Konversation), Einstellungs-/Feld-Popup,
  * Toasts, HTTP/Bilder, Übersetzung (DeepL -> lokales LLM), Ollama-Client, PDF-Auslieferung.
  * Darstellung macht PdfSharedTheme (pdf-style-*.js), Seiten-Auslesen der jeweilige Adapter.
  *
  * Einbindung (Reihenfolge: pdfmake, vfs_fonts, pdf-lib, [xlsx], pdf-style-core, -article, -chat, [-invoice], Core):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.7.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.8.0
  * Benötigte Grants im Userscript: GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_listValues
  */
 (function (global) {
     'use strict';
 
-    const VERSION = '4.7.1';
+    const VERSION = '4.8.0';
     const DB_NAME = 'MarketplacePdfExport';
     const DB_VERSION = 3;
     const UI_PREFIX = 'mpe';
@@ -239,10 +239,10 @@
         return null;
     }
 
-    /** Freie Datumseingabe („1.1.26“, „2026-01-05“) -> „01.01.2026“; '' bei leer, null bei ungültigem Kalenderdatum. */
+    /** Freie Datumseingabe („1.1.26“, „2026-01-05“) -> „01.01.2026“; '' bei leer oder „unbekannt“, null bei ungültigem Kalenderdatum. */
     function normalizeDateInput(raw) {
         const s = String(raw ?? '').trim();
-        if (!s) return '';
+        if (!s || /^unbekannt$/i.test(s)) return '';
         const iso = toIsoDate(s);
         if (!iso) return null;
         const d = new Date(`${iso}T00:00:00Z`);
@@ -873,7 +873,9 @@
         { key: 'returnTrackingId', label: 'Rücksende-Sendungsnummer (leer = keine Rücksendung, „n/a“ = Rücksendung ohne Nummer)' },
         { key: 'buyerName', label: 'Käufername' },
         { key: 'buyerAddress', label: 'Anschrift des Käufers (für die Rechnung, eine Zeile je Adresszeile)', type: 'textarea', rows: 3, cap: 'conversationInvoice' },
+        { key: 'sellerAddress', label: 'Anschrift des Verkäufers (für den Beleg; leer = Artikelstandort)', type: 'textarea', rows: 3, cap: 'conversationInvoice' },
         { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ, für die Rechnung)', cap: 'conversationInvoice' },
+        { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ, für die Rechnung)', cap: 'conversationInvoice' },
         { key: 'buyerUrl', label: 'Käufer-Link' },
         { key: 'sellerName', label: 'Verkäufername' },
         { key: 'sellerUrl', label: 'Verkäufer-Link' },
@@ -900,18 +902,60 @@
     const isPickup = (v) => /abhol/i.test(String(v || ''));
     const isGiveaway = (adType) => /zu verschenken/i.test(String(adType || ''));
 
-    /** Felder, die bei Verschenken bzw. Abholung nicht nötig sind (werden im Formular deaktiviert und nicht als fehlend gemeldet). */
+    /**
+     * Felder, die bei Verschenken bzw. Abholung nicht nötig sind (werden im Formular deaktiviert und nicht als fehlend gemeldet).
+     * Rückgabe: Liste der Schlüssel; `reasons[schlüssel]` nennt den Grund (Popup/Tooltip im Formular).
+     */
     function kleinanzeigenFieldRules(v) {
         const off = [];
+        const reasons = {};
+        const mark = (keys, reason) => keys.forEach((k) => { off.push(k); reasons[k] = reasons[k] || reason; });
         const withShipping = /mit versand/i.test(String(v.adType || ''));
         if (isGiveaway(v.adType)) {
-            off.push('listedPrice', 'price', 'buyerProtection', 'paymentMethod', 'returnTrackingId');
-            if (!withShipping) off.push('listedShipping', 'shipping', 'trackingId', 'trackingCarrier');
+            mark(['listedPrice', 'price', 'buyerProtection', 'paymentMethod', 'returnTrackingId'], `Anzeigentyp „${v.adType}“: kein Preis, keine Zahlung`);
+            if (!withShipping) mark(['listedShipping', 'shipping', 'trackingId', 'trackingCarrier'], 'Zu verschenken ohne Versand');
         }
         if ((isPickup(v.listedShipping) && !isNa(v.listedShipping) && !withShipping) || isPickup(v.shipping) || v.paymentMethod === 'Bar bei Abholung') {
-            off.push('buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId');
+            mark(['buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId', 'deliveredDate'], 'Abholung bzw. „Bar bei Abholung“: kein Versand, kein Käuferschutz');
         }
-        return Array.from(new Set(off));
+        const result = Array.from(new Set(off));
+        result.reasons = reasons;
+        return result;
+    }
+
+    const DEFAULT_PAYPAL_FEE = { fixed: '0,35', percent: '2,49' };
+
+    /** PayPal-Gebühr für den Verkäufer in Cent: fester Anteil + Prozent vom empfangenen Betrag (Artikel + Versand), Werte aus den Einstellungen. */
+    function paypalFee(receivedCents, settings = {}) {
+        const fixed = toCents(settings.paypalFeeFixed ?? DEFAULT_PAYPAL_FEE.fixed, true) || 0;
+        const percent = Number(String(settings.paypalFeePercent ?? DEFAULT_PAYPAL_FEE.percent).replace(',', '.')) || 0;
+        return Math.round(fixed + (receivedCents * percent) / 100);
+    }
+
+    /**
+     * Kleinanzeigen-Formular: „Preis (vereinbart)“ ist geteilt in Artikelpreis | Gesamt (inkl. Versand); das jeweils andere Feld
+     * wird berechnet. Bei PayPal (Verkäufer) wird die Gebühr vorgeschlagen, solange sie leer ist oder selbst vorgeschlagen wurde.
+     * Rückgabe: zu setzende Werte; `source` = zuletzt bearbeitetes Preisfeld, isAuto(key) = Wert stammt aus einem Vorschlag.
+     */
+    function kleinanzeigenPriceCompute(values, source, settings = {}, isAuto = () => false) {
+        const cents = (v) => toCents(v, true);
+        const pickup = isPickup(values.shipping) || values.paymentMethod === 'Bar bei Abholung';
+        const ship = pickup ? 0 : cents(values.shipping) || 0;
+        const out = {};
+        const fmt = (c) => (c === null ? '' : (c / 100).toFixed(2).replace('.', ','));
+        if (source === 'priceTotal') {
+            const total = cents(values.priceTotal);
+            if (total !== null) out.price = fmt(Math.max(0, total - ship));
+        } else {
+            const price = cents(values.price);
+            out.priceTotal = price === null ? '' : fmt(price + ship);
+        }
+        const price = out.price !== undefined ? cents(out.price) : cents(values.price);
+        const feeOpen = isNa(values.buyerProtection) || !String(values.buyerProtection || '').trim() || isAuto('buyerProtection');
+        if (values.role === 'SELLER' && /^paypal$/i.test(String(values.paymentMethod || '').trim()) && price !== null && feeOpen) {
+            out.buyerProtection = fmt(paypalFee(price + ship, settings));
+        }
+        return out;
     }
 
     const GERMAN_STATES = ['Baden-Württemberg', 'Bayern', 'Berlin', 'Brandenburg', 'Bremen', 'Hamburg', 'Hessen', 'Mecklenburg-Vorpommern', 'Niedersachsen', 'Nordrhein-Westfalen', 'Rheinland-Pfalz', 'Saarland', 'Sachsen', 'Sachsen-Anhalt', 'Schleswig-Holstein', 'Thüringen'];
@@ -941,7 +985,7 @@
      * Verkauf: Käufer + Anschrift; PayPal-Gebühr als Transaktionsgebühr. Kauf: bezahlt = Preis + Versand (+ Käuferschutz außer PayPal).
      * Abholung: kein Versand, Versand/Zustellung = Abholtag, Zahlungsart „Bar bei Abholung“, falls keine andere bekannt ist.
      */
-    function kleinanzeigenOrderFromMeta(meta, { imageUrl = '' } = {}) {
+    function kleinanzeigenOrderFromMeta(meta, { imageUrl = '', settings = {} } = {}) {
         const adId = String(meta.adId || '');
         if (!/^\d+$/.test(adId)) throw new Error('Anzeigen-ID fehlt – Beleg nicht möglich');
         const role = meta.role === 'BUYER' ? 'BUYER' : 'SELLER';
@@ -950,10 +994,12 @@
         if (price === null) throw new Error('Vereinbarter Preis unbekannt – bitte im ⚙️-Popup „Preis (vereinbart)“ eintragen');
         const pickup = isPickup(meta.shipping) || meta.paymentMethod === 'Bar bei Abholung' || (isPickup(meta.listedShipping) && !/\d/.test(String(meta.shipping || '')));
         const shipping = pickup ? 0 : toCents(meta.shipping, true) || 0;
-        const fee = toCents(meta.buyerProtection, true) || 0;
         const paypal = /^paypal$/i.test(String(meta.paymentMethod || '').trim());
+        // PayPal (Verkäufer): Gebühr vom empfangenen Betrag (Artikel + Versand), wenn nicht manuell eingetragen
+        const fee = toCents(meta.buyerProtection, true) ?? (paypal && role === 'SELLER' && !pickup ? paypalFee(price + shipping, settings) : 0);
         const date = toIsoDate(meta.transactionDate) || '';
         const nameOf = (s) => (isNa(s) ? '' : cleanText(String(s || '').replace(/\s*\([^)]*\)\s*$/, '')));
+        const linesOf = (s) => (isNa(s) ? [] : String(s || '').split(/\r?\n/).map(cleanText).filter(Boolean));
         const base = {
             orderId: adId,
             platform: 'kleinanzeigen',
@@ -961,21 +1007,30 @@
             orderUrl: meta.adUrl || '',
             soldDate: date,
             paidDate: date,
+            pickup,
             shippedDate: toIsoDate(meta.shippedDate) || (pickup ? date : ''),
-            deliveredDate: pickup ? date : '',
-            shippingService: pickup ? 'Abholung' : isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
+            deliveredDate: pickup ? date : toIsoDate(meta.deliveredDate) || '',
+            // Abholung: kein Versandservice (Beleg zeigt „n/a“ und „Abholung am“)
+            shippingService: pickup || isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
             shippingCarrier: pickup || isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
             trackingId: isNa(meta.trackingId) ? '' : meta.trackingId || '',
             paymentMethod: pickup && (isNa(meta.paymentMethod) || !meta.paymentMethod) ? 'Bar bei Abholung' : isNa(meta.paymentMethod) ? '' : meta.paymentMethod || '',
             items: [{ itemId: adId, title: meta.adTitle || 'n/a', quantity: 1, unitPrice: price, total: price, imageUrl }]
         };
         if (role === 'BUYER') {
-            return { ...base, seller: { name: nameOf(meta.sellerName), username: '' }, paid: { total: price + shipping + (!paypal ? fee : 0), shipping } };
+            // Verkäuferanschrift = eingetragene Anschrift, sonst Artikelstandort; eigene Anschrift aus „Anschrift des Käufers“
+            const sellerAddress = linesOf(meta.sellerAddress);
+            return {
+                ...base,
+                seller: { name: nameOf(meta.sellerName), username: '', address: sellerAddress.length ? sellerAddress : linesOf(meta.location) },
+                ownAddress: linesOf(meta.buyerAddress),
+                paid: { total: price + shipping + (!paypal ? fee : 0), shipping }
+            };
         }
         return {
             ...base,
             buyer: { name: nameOf(meta.buyerName) },
-            address: String(meta.buyerAddress || '').split(/\r?\n/).map(cleanText).filter(Boolean),
+            address: linesOf(meta.buyerAddress),
             paid: { shipping, refund: 0 },
             fees: { transactionFee: paypal ? fee : 0, adFee: 0 },
             shippingActual: pickup || (giveaway && !shipping) ? { cents: 0, carrier: '', product: pickup ? 'Abholung' : 'kein Versand', source: 'auto' } : null
@@ -1099,6 +1154,9 @@
         const c = { primary: '#0064d2', primaryText: '#ffffff', ...colors };
         const css = `
             .${UI_PREFIX}-btn{display:inline-flex;align-items:center;gap:4px;border-radius:16px;padding:6px 12px;font:600 12.5px/1.2 system-ui,-apple-system,Segoe UI,sans-serif;cursor:pointer;white-space:nowrap;border:1px solid ${c.primaryBorder || c.primary};background:${c.primary};color:${c.primaryText}}
+            .${UI_PREFIX}-bar .${UI_PREFIX}-btn{padding:3px 10px;font-size:12px;border-radius:14px;min-height:0;height:auto;line-height:1.2}
+            .${UI_PREFIX}-bar .${UI_PREFIX}-btn--icon{width:26px;height:26px;padding:0}
+            .${UI_PREFIX}-reason{position:absolute;left:0;top:100%;z-index:5;margin-top:2px;max-width:320px;background:#1e293b;color:#fff;padding:6px 8px;border-radius:6px;font:12px/1.35 system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.25);pointer-events:none}
             .${UI_PREFIX}-btn[disabled]{opacity:.6;cursor:progress}
             .${UI_PREFIX}-btn--ghost{background:#f3f4f6;color:#111827;border-color:#d1d5db}
             .${UI_PREFIX}-btn--icon{width:30px;height:30px;padding:0;justify-content:center;border-radius:50%}
@@ -1250,14 +1308,15 @@
         return { element: box, input, get: () => normalizeDateInput(input.value) || input.value.trim() };
     }
 
-    const isDateField = (f) => f.type === 'date' || /\(TT\.MM\.JJJJ\)/.test(f.label || '');
+    // „(TT.MM.JJJJ)“ oder „(TT.MM.JJJJ, Zusatz)“ -> Datumsfeld mit Kalender (Kleinanzeigen „Versand am“ hatte keinen, 23.11.2026)
+    const isDateField = (f) => f.type === 'date' || /\(TT\.MM\.JJJJ[,)]/.test(f.label || '');
 
     /**
      * Generisches Formular-Popup.
      * sections: [{ title, hint, fields: [{ key, label, type, options, value, original, wide, hint, missing }] }]
      * buttons:  [{ label, value, primary }]  -> Promise<{ button, values }> bzw. null bei Abbruch
      */
-    function openForm({ title, hint, sections, buttons, validate, rules }) {
+    function openForm({ title, hint, sections, buttons, validate, rules, compute }) {
         return new Promise((resolve) => {
             document.getElementById(`${UI_PREFIX}-modal`)?.remove();
             const overlay = document.createElement('div');
@@ -1269,6 +1328,7 @@
             const inputs = new Map();
             const setters = new Map();
             const wraps = new Map();
+            const pairs = [];
 
             for (const sec of sections) {
                 const box = document.createElement('div');
@@ -1331,10 +1391,43 @@
                         wraps.set(f.key, box);
                         continue;
                     }
+                    if (f.type === 'pair') {
+                        // zwei Eingaben in einer Zelle (z. B. Artikelpreis | Gesamt): eine wird bearbeitet, die andere ist grau und berechnet
+                        const wrap = document.createElement('div');
+                        wrap.className = `${UI_PREFIX}-field`;
+                        wrap.appendChild(document.createTextNode(f.label));
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex;gap:6px';
+                        const mkInput = (key, label, val) => {
+                            const box = document.createElement('label');
+                            box.style.cssText = 'display:flex;flex-direction:column;gap:1px;flex:1;font-size:10.5px;color:#6b7280';
+                            const input = document.createElement('input');
+                            input.type = 'text';
+                            input.autocomplete = 'off';
+                            input.value = val ?? '';
+                            input.dataset.key = key;
+                            input.setAttribute('aria-label', label);
+                            box.append(document.createTextNode(label), input);
+                            row.appendChild(box);
+                            inputs.set(key, () => input.value.trim());
+                            setters.set(key, (v) => { input.value = v; });
+                            return input;
+                        };
+                        const first = mkInput(f.key, f.firstLabel || 'Wert', value);
+                        const second = mkInput(f.second.key, f.second.label, f.second.value);
+                        pairs.push({ first, second, source: first });
+                        wrap.appendChild(row);
+                        if (f.original !== undefined && String(f.original) !== String(value)) wrap.classList.add(`${UI_PREFIX}-field--changed`);
+                        wrap.dataset.original = f.original ?? '';
+                        grid.appendChild(wrap);
+                        wraps.set(f.key, wrap);
+                        continue;
+                    }
                     const wrap = document.createElement('label');
                     wrap.className = `${UI_PREFIX}-field${f.wide || f.type === 'textarea' ? ` ${UI_PREFIX}-field--wide` : ''}${f.missing ? ` ${UI_PREFIX}-field--missing` : ''}`;
                     wrap.appendChild(document.createTextNode(f.label));
                     wraps.set(f.key, wrap);
+                    wrap.dataset.original = f.original ?? '';
                     let input;
                     if (isDateField(f)) {
                         const date = createDateInput(value, f.label);
@@ -1365,7 +1458,22 @@
                         input.type = f.type === 'password' ? 'password' : 'text';
                         input.value = value;
                         input.autocomplete = 'off';
+                        if (f.placeholder) input.placeholder = f.placeholder;
+                        if (f.suggestions && f.suggestions.length) {
+                            // frühere Einträge zum Auswählen (Klick zeigt die Liste, sofern der Browser showPicker kennt)
+                            const list = document.createElement('datalist');
+                            list.id = `${UI_PREFIX}-list-${f.key}`;
+                            for (const s of f.suggestions) {
+                                const o = document.createElement('option');
+                                o.value = s;
+                                list.appendChild(o);
+                            }
+                            input.setAttribute('list', list.id);
+                            input.addEventListener('click', () => { try { input.showPicker(); } catch { /* Browser ohne showPicker für Listen */ } });
+                            wrap.appendChild(list);
+                        }
                     }
+                    input.dataset.key = f.key;
                     if (f.original !== undefined && String(f.original) !== String(value)) wrap.classList.add(`${UI_PREFIX}-field--changed`);
                     if (f.hint) input.title = f.hint;
                     wrap.appendChild(input);
@@ -1378,21 +1486,80 @@
             }
 
             // Abhängige Felder (z. B. „Zu verschenken“ -> Preis/Versand) deaktivieren; Werte bleiben erhalten
+            const reasons = new Map();
+            const valuesNow = () => { const values = {}; inputs.forEach((getter, key) => { values[key] = getter(); }); return values; };
             const applyRules = () => {
-                if (!rules) return;
-                const values = {};
-                inputs.forEach((getter, key) => { values[key] = getter(); });
-                const off = new Set(rules(values));
+                reasons.clear();
+                if (rules) {
+                    const list = rules(valuesNow());
+                    const off = new Set(list);
+                    wraps.forEach((wrap, key) => {
+                        const disabled = off.has(key);
+                        wrap.querySelectorAll('input,select,textarea,button').forEach((el) => {
+                            el.disabled = disabled;
+                            // Firefox leitet Klicks auf deaktivierte Felder nicht weiter -> Klick geht an die Zelle (Begründung)
+                            el.style.pointerEvents = disabled ? 'none' : '';
+                        });
+                        wrap.style.opacity = disabled ? '0.45' : '';
+                        if (disabled) reasons.set(key, `Grau: ${(list.reasons && list.reasons[key]) || 'für diese Art der Übergabe nicht nötig'} – der Wert bleibt gespeichert.`);
+                    });
+                }
+                for (const p of pairs) {
+                    const derived = p.source === p.first ? p.second : p.first;
+                    derived.readOnly = true;
+                    derived.style.background = '#e5e7eb';
+                    derived.title = 'Grau: wird aus dem anderen Feld berechnet – zum Bearbeiten anklicken';
+                    p.source.readOnly = false;
+                    p.source.style.background = '';
+                    p.source.title = '';
+                }
                 wraps.forEach((wrap, key) => {
-                    const disabled = off.has(key);
-                    wrap.querySelectorAll('input,select,textarea,button').forEach((el) => { el.disabled = disabled; });
-                    wrap.style.opacity = disabled ? '0.45' : '';
-                    wrap.title = disabled ? 'Für diese Art der Übergabe nicht nötig' : '';
+                    const current = inputs.get(key) ? inputs.get(key)() : undefined;
+                    const text = reasons.get(key)
+                        || (wrap.classList.contains(`${UI_PREFIX}-field--missing`) ? 'Rot umrandet: Wert fehlt („n/a“) – bitte ergänzen, sonst steht „n/a“ im PDF.' : '')
+                        || (autoValues.has(key) && autoValues.get(key) === current ? 'Automatisch berechnet (z. B. PayPal-Gebühr aus Preis + Versand und den Einstellungen) – kann überschrieben werden.' : '')
+                        || (wrap.classList.contains(`${UI_PREFIX}-field--changed`) ? `Orange: manuell geändert (ausgelesen: „${wrap.dataset.original || 'leer'}“). Gilt auch für künftige Exporte; „Konversation zurücksetzen“ stellt den Wert wieder her.` : '');
+                    wrap.dataset.reason = text;
+                    wrap.title = text;
                 });
             };
-            modal.addEventListener('input', applyRules);
-            modal.addEventListener('change', applyRules);
+            // berechnete Felder (z. B. Gesamt aus Artikelpreis + Versand, PayPal-Gebühr): Vorschläge merken, damit sie weiter mitlaufen
+            const autoValues = new Map();
+            const runCompute = (source) => {
+                if (!compute) return;
+                const updates = compute(valuesNow(), source, (key) => autoValues.has(key) && autoValues.get(key) === (inputs.get(key) ? inputs.get(key)() : undefined)) || {};
+                for (const [key, v] of Object.entries(updates)) {
+                    if (key === source || !setters.has(key)) continue;
+                    setters.get(key)(v);
+                    autoValues.set(key, v);
+                }
+            };
+            for (const p of pairs) {
+                for (const el of [p.first, p.second]) {
+                    el.addEventListener('focus', () => {
+                        if (p.source === el) return;
+                        p.source = el;
+                        applyRules();
+                    });
+                }
+            }
+            modal.addEventListener('input', (ev) => { runCompute(ev.target.dataset && ev.target.dataset.key); applyRules(); });
+            modal.addEventListener('change', (ev) => { runCompute(ev.target.dataset && ev.target.dataset.key); applyRules(); });
+            runCompute(pairs[0] ? pairs[0].first.dataset.key : '');
             applyRules();
+            // Klick auf markiertes/graues Feld: kleines Popup mit dem Grund (Tooltip zusätzlich über title)
+            modal.addEventListener('click', (ev) => {
+                const wrap = ev.target instanceof Element ? ev.target.closest(`.${UI_PREFIX}-field`) : null;
+                if (!wrap || !wrap.dataset.reason) return;
+                modal.querySelector(`.${UI_PREFIX}-reason`)?.remove();
+                const bubble = document.createElement('div');
+                bubble.className = `${UI_PREFIX}-reason`;
+                bubble.setAttribute('role', 'status');
+                bubble.textContent = wrap.dataset.reason;
+                wrap.style.position = 'relative';
+                wrap.appendChild(bubble);
+                setTimeout(() => bubble.remove(), 6000);
+            });
 
             const bar = document.createElement('div');
             bar.className = `${UI_PREFIX}-buttons`;
@@ -1668,8 +1835,12 @@
             '',
             ...lines
         ].join('\n');
-        const r = await ollamaGenerate(settings, prompt, { json: true, timeoutMs: 90000 });
+        // je Chatinhalt nur einmal fragen (kein erneutes Scannen ohne neue Nachrichten)
+        const cacheKey = `llm:return:${hashText(prompt)}`;
+        const cached = await dbGet('cache', cacheKey);
+        const r = cached && cached.data ? { ok: true, data: cached.data } : await ollamaGenerate(settings, prompt, { json: true, timeoutMs: 90000 });
         if (!r.ok) return { value: null, error: r.error };
+        if (!cached) await dbPut('cache', { key: cacheKey, data: r.data, updatedAt: new Date().toISOString() });
         if (!r.data.returned) return { value: '' };
         const id = String(r.data.returnTrackingId || '').replace(/\s+/g, '').toUpperCase();
         const known = candidates.includes(id) || lines.some((l) => l.replace(/\s+/g, '').toUpperCase().includes(id));
@@ -1847,15 +2018,15 @@
     function computeOrderAmounts(order) {
         const ov = order.overrides || {};
         const pick = (k, base) => (ov[k] !== undefined && ov[k] !== null ? ov[k] : base);
-        // Unbezahlt abgebrochen: steht mit 0 EUR im Bericht (vollständig wie eBays Meldung ans Finanzamt)
+        // Unbezahlt abgebrochen: Artikelpreis und Versanderlös bleiben sichtbar, die Erstattung gleicht beides aus,
+        // Versandkosten 0 -> Gesamt 0 EUR (vollständig wie eBays Meldung ans Finanzamt; Rückmeldung 23.11.2026)
         const voided = order.cancelled && !order.paidDate;
-        const paid = voided ? {} : order.paid || {};
+        const paid = order.paid || {};
         const fees = voided ? {} : order.fees || {};
-        if (voided) order = { ...order, items: [], shippingActual: null };
         const itemsTotal = pick('itemsTotal', (order.items || []).reduce((s, i) => s + (i.total || 0), 0) || paid.subtotal || 0);
         const shippingCharged = pick('shippingCharged', paid.shipping || 0);
-        const refund = pick('refund', paid.refund || 0);
-        const shippingActual = pick('shippingActual', order.shippingActual ? order.shippingActual.cents : null);
+        const refund = pick('refund', voided ? itemsTotal + shippingCharged : paid.refund || 0);
+        const shippingActual = pick('shippingActual', voided ? 0 : order.shippingActual ? order.shippingActual.cents : null);
         const transactionFee = pick('transactionFee', fees.transactionFee || 0);
         const adFee = pick('adFee', (fees.adFee || 0) + (fees.other || []).reduce((s, f) => s + f.cents, 0));
         const subtotal = itemsTotal + shippingCharged;
@@ -1903,11 +2074,12 @@
         ['adFee', 'Anzeigengebühren']
     ];
     const PURCHASE_FIELDS = [['itemsTotal', 'Artikelpreis'], ['shipping', 'Versandkosten'], ['fees', 'Gebühren (z. B. Käuferschutz; Rabatt negativ)'], ['refund', 'Erstattung']];
+    // leer bzw. „unbekannt“ = unbekannt (Rückmeldung 29.11.2026); Bericht und Excel zeigen dann „unbekannt“
     const ACQUISITION_FIELDS = [
-        { key: 'acquiredAt', label: 'Erworben am (TT.MM.JJJJ)', type: 'date' },
-        { key: 'acquiredFrom', label: 'Erworben von', type: 'select', options: [['', '–'], ['Privatkauf', 'Privatkauf'], ['Gewerblicher Kauf', 'Gewerblicher Kauf']] },
-        { key: 'acquisitionPrice', label: 'Anschaffungspreis (EUR)' },
-        { key: 'originalInvoiceNumber', label: 'Originale Rechnungsnummer (Erwerb)' },
+        { key: 'acquiredAt', label: 'Erworben am (TT.MM.JJJJ)', type: 'date', hint: 'leer oder „unbekannt“ = unbekannt' },
+        { key: 'acquiredFrom', label: 'Erworben von', type: 'select', options: [['', '–'], ['unbekannt', 'unbekannt'], ['Privatkauf', 'Privatkauf'], ['Gewerblicher Kauf', 'Gewerblicher Kauf']] },
+        { key: 'acquisitionPrice', label: 'Anschaffungspreis (EUR)', placeholder: 'unbekannt' },
+        { key: 'originalInvoiceNumber', label: 'Originale Rechnungsnummer (Erwerb)', placeholder: 'unbekannt' },
         { key: 'saleReason', label: 'Verkaufsgrund', wide: true }
     ];
 
@@ -1974,7 +2146,7 @@
                 sellerAddress: values.sellerAddress !== (order.seller?.address || []).join('\n') ? values.sellerAddress : '',
                 paidDate: paidDate !== (order.paidDate || '') ? paidDate : '',
                 shippingService: values.shippingService !== (order.shippingService || '') ? values.shippingService : '',
-                shippingCarrier: values.shippingCarrier !== (order.shippingCarrier || '') ? values.shippingCarrier : '',
+                shippingCarrier: values.shippingCarrier !== undefined && values.shippingCarrier !== (order.shippingCarrier || '') ? values.shippingCarrier : '',
                 trackingId: values.trackingId !== undefined && values.trackingId !== (order.trackingId || '') ? values.trackingId : '',
                 itemTitles,
                 fullRefund: Boolean(values.fullRefund)
@@ -2002,7 +2174,8 @@
             if (delivered !== undefined) manualDates.deliveredDate = delivered && delivered !== order.deliveredDate ? delivered : '';
             next.manualDates = manualDates;
         }
-        const manual = (o) => JSON.stringify([o.overrides || {}, o.purchaseEdits || null, o.acquisition || null, o.manualDates || null, o.shippingActual?.source === 'manual' ? o.shippingActual : null, o.receiptPhoto?.addedAt || null]);
+        if (Object.prototype.hasOwnProperty.call(values, 'itemImage')) next.itemImage = values.itemImage || null;
+        const manual = (o) => JSON.stringify([o.overrides || {}, o.purchaseEdits || null, o.acquisition || null, o.manualDates || null, o.shippingActual?.source === 'manual' ? o.shippingActual : null, o.receiptPhoto?.addedAt || null, o.itemImage?.addedAt || null]);
         if (manual(next) !== manual(order)) next.editedAt = new Date().toISOString();
         return next;
     }
@@ -2394,6 +2567,8 @@
         }
         const fields = (purchase ? PURCHASE_FIELDS : AMOUNT_FIELDS).map(([key, label]) => ({ key, label, value: cur[key], original: auto[key] }));
         if (!purchase) fields.push({ key: 'shippingProduct', label: `Versandtarif zum ${dateDe(date)} (setzt „Versandkosten“)`, type: 'select', options, value: '', wide: true });
+        // bisherige Verkaufsgründe als Vorschläge (Rückmeldung 29.11.2026)
+        const reasons = purchase ? [] : [...new Set((await dbGetAll('orders')).map((o) => cleanText(o.acquisition && o.acquisition.reason)).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'de'));
         const answer = await openForm({
             title: `✏️ Bestellung ${order.orderId} – Beträge & Erwerb`,
             hint: [reason, `Versandservice laut Bestellung: ${order.shippingService || 'n/a'}. Beträge in EUR, orange = manuell geändert.`, purchase ? 'Erstattungen laut eBay-Käuferseite werden automatisch übernommen; hier nur Abweichungen eintragen.' : '', order.editedAt ? `Zuletzt manuell angepasst am ${new Date(order.editedAt).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })}.` : 'Noch nicht manuell angepasst.'].filter(Boolean).join(' · '),
@@ -2426,8 +2601,8 @@
                             }
                         },
                         { key: 'paidDate', label: 'Bezahlt am (TT.MM.JJJJ)', value: dateDe(effective.paidDate) },
-                        { key: 'shippingService', label: 'Versandservice', value: effective.shippingService || '' },
-                        { key: 'shippingCarrier', label: 'Versanddienstleister', value: effective.shippingCarrier || '' },
+                        // eine Angabe genügt (Rückmeldung 23.11.2026); Dienstleister für Links wird daraus erkannt
+                        { key: 'shippingService', label: 'Versandservice / Versanddienstleister', value: effective.shippingService || effective.shippingCarrier || '' },
                         { key: 'trackingId', label: 'Sendungsnummer', value: effective.trackingId || '' },
                         ...(effective.items || []).map((item, index) => ({ key: `itemTitle${index}`, label: `Artikelname ${index + 1}`, value: item.title || '', wide: true })),
                         { key: 'fullRefund', label: 'Vollständig erstattet / Rückgabe (Gesamtbetrag 0 EUR)', type: 'checkbox', value: order.purchaseEdits?.fullRefund }
@@ -2440,7 +2615,11 @@
                         { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ)', type: 'date', value: dateDe(effectiveDates(order).shippedDate), original: dateDe(order.shippedDate) },
                         { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', type: 'date', value: dateDe(effectiveDates(order).deliveredDate), original: dateDe(order.deliveredDate) }
                     ]
-                }, { title: 'Erwerb (Verkaufsbericht: Haltedauer, Anschaffungspreis, Ertrag)', fields: ACQUISITION_FIELDS.map((f) => ({ ...f, value: cur[f.key] })) }] : [])
+                }, { title: 'Erwerb (Verkaufsbericht: Haltedauer, Anschaffungspreis, Ertrag; leer = unbekannt)', fields: ACQUISITION_FIELDS.map((f) => ({ ...f, value: cur[f.key], ...(f.key === 'saleReason' ? { suggestions: reasons } : {}) })) }] : []),
+                {
+                    title: 'Artikelbild (nur nötig, wenn kein Anzeigenbild abrufbar ist; sonst Platzhalter im Beleg)',
+                    fields: [{ key: 'itemImage', label: '🖼️ Eigenes Artikelbild (JPEG/PNG)', type: 'image', value: order.itemImage || null }]
+                }
             ],
             buttons: [{ label: 'Abbrechen', value: null }, { label: 'Manuelle Beträge löschen', value: 'reset' }, { label: 'Speichern', value: 'save', primary: true }],
             validate: (button, values) => { if (button === 'save') applyOrderEdits(order, values); }
@@ -2505,18 +2684,28 @@
         const s = ctx.settings;
         const carrier = detectCarrier(order.trackingId, order.shippingService);
         const dates = effectiveDates(order);
+        const ka = order.platform === 'kleinanzeigen';
+        const ownLines = String(s.ownAddress || '').split(/\r?\n/).filter(Boolean);
+        // Kauf: eigene Anschrift aus „Anschrift des Käufers“ der Konversation, sonst aus den Einstellungen
+        const myAddress = order.ownAddress && order.ownAddress.length
+            ? (s.ownFullName && !order.ownAddress[0].includes(s.ownFullName) ? [s.ownFullName, ...order.ownAddress] : order.ownAddress)
+            : [s.ownFullName || 'n/a', ...ownLines];
         return {
             platform: ctx.platform,
             brand: ctx.brand,
             scriptLabel: ctx.scriptLabel,
             exportedAt: Theme.formatExportTimestamp(new Date()),
             purchase,
+            // Kleinanzeigen: Bezeichnung frei wählbar (Rechnung, Privatrechnung, Eigenrechnung, Quittung, Privatquittung), Präfix „Kleinanzeigen-“ abschaltbar
+            documentLabel: purchase ? 'Kaufbeleg' : ka ? s.receiptLabel || 'Rechnung' : 'Rechnung',
+            brandPrefix: !ka || s.receiptBrandPrefix !== false,
+            pickup: Boolean(order.pickup),
             note: purchase ? 'Selbst erstellter Kaufbeleg für die eigenen Unterlagen. Ersetzt keine Originalrechnung des Verkäufers.' : s.privateSaleNote || '',
             seller: purchase
                 ? { name: order.seller?.name || 'n/a', lines: order.seller?.address || [], username: order.seller?.username || '' }
-                : { name: s.ownFullName, lines: String(s.ownAddress || '').split(/\r?\n/).filter(Boolean), username: s.ownUsername || '' },
+                : { name: s.ownFullName, lines: ownLines, username: s.ownUsername || '' },
             buyer: purchase
-                ? { lines: [s.ownFullName || 'n/a', ...String(s.ownAddress || '').split(/\r?\n/).filter(Boolean)] }
+                ? { lines: myAddress }
                 : { lines: order.address && order.address.length ? order.address : [order.buyer && order.buyer.name, order.buyer && order.buyer.username ? `(${order.buyer.username})` : ''] },
             order: {
                 orderId: order.orderId,
@@ -2689,6 +2878,8 @@
 
     const COMMON_GLOBAL_FIELDS = [
         { key: 'ownFullName', label: 'Eigener Klarname' },
+        { key: 'ownAddress', label: 'Absenderadresse für Rechnungen/Belege (ohne Name)', type: 'textarea', rows: 3 },
+        { key: 'privateSaleNote', label: 'Hinweis auf der Rechnung (z. B. Privatverkauf, leer = kein Hinweis)', type: 'textarea', rows: 3 },
         { key: 'deeplKey', label: 'DeepL-API-Key', type: 'password' },
         { key: 'ollamaUrl', label: 'Ollama-Endpunkt' },
         { key: 'ollamaModel', label: 'Ollama-Modell' },
@@ -2784,11 +2975,24 @@
             }
             const buttons = [{ label: 'Abbrechen', value: null }];
             if (merged) buttons.push({ label: 'Konversation zurücksetzen', value: 'reset' });
+            // gespeicherte Beleg-Angaben (Beträge, Erwerb, Verkaufsgrund) auch aus ⚙️ erreichbar (Rückmeldung 16.12.2026)
+            const invoiceOrder = merged && config.adapter.orderFromMeta && /^\d+$/.test(String(merged.meta.adId || '')) ? await dbGet('orders', String(merged.meta.adId)) : null;
+            if (invoiceOrder) buttons.push({ label: '✏️ Beträge & Erwerb', value: 'amounts' });
             buttons.push({ label: 'Speichern', value: 'save', primary: mode !== 'export' });
             if (mode === 'export') buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: true });
 
-            const answer = await openForm({ title: `⚙️ ${config.scriptName} – Einstellungen & Felder (v${config.scriptVersion})`, sections, buttons, rules: config.fieldRules });
+            const answer = await openForm({
+                title: `⚙️ ${config.scriptName} – Einstellungen & Felder (v${config.scriptVersion})`,
+                sections,
+                buttons,
+                rules: config.fieldRules,
+                compute: config.formCompute ? (values, source, isAuto) => config.formCompute(values, source, { ...store.get(), ...values }, isAuto) : null
+            });
             if (!answer) return null;
+            if (answer.button === 'amounts') {
+                await editOrder(invoiceOrder.orderId);
+                return { action: 'amounts' };
+            }
             const nextSettings = { ...settings };
             for (const f of globalFieldDefs) if (answer.values[f.key] !== undefined) nextSettings[f.key] = answer.values[f.key];
             store.set(nextSettings);
@@ -3336,7 +3540,11 @@
                 if (!order) return;
                 const model = buildOrderDocumentModel(order, docCtx());
                 const images = await Promise.all(model.items.map((i) => (i.imageUrl ? fetchImage(i.imageUrl, 'artikel.jpg') : null)));
-                model.items.forEach((it, n) => { it.imageDataUrl = images[n] ? images[n].dataUrl : ''; });
+                // kein Bild abrufbar: selbst hochgeladenes Artikelbild, sonst Platzhaltersymbol
+                model.items.forEach((it, n) => {
+                    it.imageDataUrl = images[n] ? images[n].dataUrl : n === 0 && order.itemImage && order.itemImage.dataUrl ? order.itemImage.dataUrl : '';
+                    it.placeholder = !it.imageDataUrl;
+                });
                 let bytes = await renderPdfBytes(Theme.buildInvoiceDocument(model));
                 if (model.receiptPhoto && order.receiptPhoto) {
                     bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: order.receiptPhoto.filename || 'empfangsnachweis.jpg', mimeType: order.receiptPhoto.mimeType, description: 'Foto der Sendung (Empfangsnachweis)' }]);
@@ -3344,7 +3552,7 @@
                 const effective = effectivePurchaseOrder(order);
                 const title = sanitizeFilename((effective.items && effective.items[0] && effective.items[0].title) || '', 160);
                 // Rechnungsdatum = Zahldatum (wie im Dokument)
-                const documentLabel = model.purchase ? 'Kaufbeleg' : 'Rechnung';
+                const documentLabel = model.documentLabel;
                 const filename = `${effective.paidDate || effective.soldDate || formatDateIso()} ${sanitizeFilename(brand)} ${documentLabel} ${order.orderId} ${title}.pdf`;
                 const settings = store.get();
                 const folder = invoiceFolderHint(effective, brand);
@@ -3382,9 +3590,12 @@
                 if (!record || !record.extracted) return;
             }
             const merged = mergeRecord({ meta: record.extracted, attributes: record.extractedAttributes || [], description: record.extractedDescription || '' }, record);
-            const fresh = await config.adapter.orderFromMeta(merged.meta, record);
+            const fresh = await config.adapter.orderFromMeta(merged.meta, record, store.get());
             if (!fresh) return;
             const { order } = await saveOrder(fresh);
+            // wie bei eBay: vor dem Beleg Beträge, Versandkosten und (bei Verkauf) Erwerb/Verkaufsgrund prüfen (Rückmeldung 16.12.2026)
+            const checked = await openOrderEditor(order, 'Vor dem Beleg prüfen: Beträge, Versandkosten und Erwerb.', { settings: store.get() });
+            if (!checked) return;
             await createInvoice(order.orderId);
         }
 
@@ -3433,14 +3644,14 @@
                 }
                 const buyer = [o.buyer && o.buyer.name, o.buyer && o.buyer.username ? `(${o.buyer.username})` : ''].filter(Boolean).join(' ');
                 const hold = holdingPeriod(acq.date, o.soldDate);
-                rows.push([dateDe(o.soldDate), { text: o.orderId, url: o.orderUrl }, { lines: [...itemLines(o), { label: 'Käufer: ', text: buyer || 'n/a', muted: true }, ...(o.cancelled && !o.paidDate ? [{ label: 'Status: ', text: 'abgebrochen, nicht bezahlt (0 EUR)', muted: true }] : [])] },
-                    a.subtotal, fees, a.total, hold, acq.reason || '', ...(withAcquisition ? [price ?? 'n/a', profit ?? 'n/a'] : [])]);
+                rows.push([dateDe(o.soldDate), { text: o.orderId, url: o.orderUrl }, { lines: [...itemLines(o), { label: 'Käufer: ', text: buyer || 'n/a', muted: true }, ...(o.cancelled && !o.paidDate ? [{ label: 'Status: ', text: 'abgebrochen, nicht bezahlt (Erstattung = Artikelpreis + Versand, 0 EUR)', muted: true }] : []), ...(withAcquisition && acq.originalInvoiceNumber ? [{ label: 'Rechnung (Erwerb): ', text: acq.originalInvoiceNumber, muted: true }] : [])] },
+                    a.subtotal, fees, a.total, hold || 'unbekannt', acq.reason || '', ...(withAcquisition ? [price ?? 'unbekannt', profit ?? 'n/a'] : [])]);
                 const c = (v) => (v || 0) / 100;
-                for (const { i, first, lineTotal } of xlsxItemLines(o.cancelled && !o.paidDate ? { ...o, items: (o.items || []).map((x) => ({ ...x, unitPrice: 0, total: 0 })) } : o, a.total)) {
+                for (const { i, first, lineTotal } of xlsxItemLines(o, a.total)) {
                     xlsx.push([xlsxDate(o.soldDate), o.orderId, i.itemId || '', i.title || '', buyer, i.quantity || 1, c(i.unitPrice), c(i.total),
                         first ? c(a.shippingCharged) : 0, first ? -c(a.refund) : 0, first ? -c(a.shippingActual) : 0, first ? -c(a.transactionFee) : 0, first ? -c(a.adFee) : 0,
                         c(lineTotal), o.shippingService || '', o.trackingId || '',
-                        first ? xlsxDate(acq.date) : null, first ? acq.from || '' : '', first ? euro(price) : null, first ? hold : '', first ? acq.reason || '' : '', first ? euro(profit) : null]);
+                        first ? xlsxDate(acq.date) || 'unbekannt' : null, first ? acq.from || '' : '', first ? euro(price) ?? 'unbekannt' : null, first ? acq.originalInvoiceNumber || 'unbekannt' : '', first ? hold || 'unbekannt' : '', first ? acq.reason || '' : '', first ? euro(profit) : null]);
                 }
             }
             const partial = t.known < orders.length ? ` (${t.known} von ${orders.length} mit Anschaffungspreis)` : '';
@@ -3469,9 +3680,9 @@
                     totals: ['Summe', '', '', t.gross, t.fees, t.net, '', '', ...(withAcquisition ? [t.acquisition, t.profit] : [])]
                 },
                 xlsx: {
-                    header: ['Datum', 'Bestellnummer', 'Artikelnummer', 'Artikel', 'Käufer', 'Stückzahl', 'Artikelpreis', 'Artikelpreis gesamt', 'Versanderlös', 'Erstattung/Rabatt', 'Versandkosten', 'Transaktionsgebühren', 'Anzeigengebühren', 'Gesamtbetrag', 'Versandservice', 'Sendungsnummer', 'Erworben am', 'Erworben von', 'Anschaffungspreis', 'Haltedauer', 'Verkaufsgrund', 'Ertrag'],
+                    header: ['Datum', 'Bestellnummer', 'Artikelnummer', 'Artikel', 'Käufer', 'Stückzahl', 'Artikelpreis', 'Artikelpreis gesamt', 'Versanderlös', 'Erstattung/Rabatt', 'Versandkosten', 'Transaktionsgebühren', 'Anzeigengebühren', 'Gesamtbetrag', 'Versandservice', 'Sendungsnummer', 'Erworben am', 'Erworben von', 'Anschaffungspreis', 'Rechnungsnummer (Erwerb)', 'Haltedauer', 'Verkaufsgrund', 'Ertrag'],
                     rows: xlsx,
-                    sum: [6, 7, 8, 9, 10, 11, 12, 13, 18, 21]
+                    sum: [6, 7, 8, 9, 10, 11, 12, 13, 18, 22]
                 }
             };
         }
@@ -3681,18 +3892,29 @@
                         dbBadge.title = inDb ? `Bestellung mit Beträgen in der lokalen Datenbank (Stand ${new Date(order.updatedAt || Date.now()).toLocaleString('de-DE')})` : 'Bestellung noch nicht in der Datenbank – Seite vollständig laden lassen';
                         if (!order) return;
                         const dates = effectiveDates(order);
+                        // text = Beschriftung inkl. Datum; done = grün (erledigt) oder grau (offen)
+                        const pill = (text, done, title) => `<span title="${title}" style="padding:2px 8px;border-radius:999px;border:1px solid ${done ? '#16a34a' : '#d1d5db'};background:${done ? '#dcfce7' : '#f9fafb'};color:${done ? '#14532d' : '#6b7280'}">${done ? '✓' : '○'} ${text}</span>`;
                         const stepHtml = [
                             [purchase ? 'Gekauft' : 'Verkauft', order.soldDate, false],
                             ['Bezahlt', order.paidDate, false],
                             ['Versandt', dates.shippedDate, dates.shippedManual],
                             ['Zugestellt', dates.deliveredDate, dates.deliveredManual]
-                        ].map(([label, iso, manual]) => `<span title="${iso ? (manual ? 'manuell eingetragen' : 'laut eBay') : 'noch offen'}" style="padding:2px 8px;border-radius:999px;border:1px solid ${iso ? '#16a34a' : '#d1d5db'};background:${iso ? '#dcfce7' : '#f9fafb'};color:${iso ? '#14532d' : '#6b7280'}">${iso ? '✓' : '○'} ${label}${iso ? ` ${dateDe(iso)}` : ''}${manual ? ' (manuell)' : ''}</span>`).join('');
+                        ].map(([label, iso, manual]) => pill(`${label}${iso ? ` ${dateDe(iso)}` : ''}${manual ? ' (manuell)' : ''}`, Boolean(iso), iso ? (manual ? 'manuell eingetragen' : 'laut eBay') : 'noch offen')).join('')
+                            + (purchase ? '' : order.feedbackReceivedAt
+                                ? pill(`Bewertung erhalten (erkannt ${dateDe(order.feedbackReceivedAt)})`, true, 'eBay zeigt kein Bewertungsdatum: Tag, an dem die Bewertung in der Verkäufe-Übersicht erkannt wurde')
+                                : pill('Bewertung', false, 'noch keine Bewertung erkannt (Verkäufe-Übersicht öffnen)'));
                         if (steps.dataset.html !== stepHtml) { steps.innerHTML = stepHtml; steps.dataset.html = stepHtml; }
                         inquiry.style.display = purchase || Boolean(order.deliveredDate) || !isPostShipment(order) ? 'none' : '';
                         const amounts = purchase ? computePurchaseAmounts(order) : computeOrderAmounts(order);
-                        const changed = Boolean(order.invoiceCreatedAt && order.invoiceAmounts &&
-                            amounts.total !== order.invoiceAmounts.total);
+                        // orange: Betrag weicht vom letzten Beleg ab bzw. vor dem ersten Beleg manuell überschriebene Beträge (FR-127)
+                        const manualAmounts = Object.keys(order.overrides || {}).length > 0 || (order.shippingActual && order.shippingActual.source === 'manual' && order.shippingActual.product === 'manuell');
+                        const changed = order.invoiceCreatedAt
+                            ? Boolean(order.invoiceAmounts && amounts.total !== order.invoiceAmounts.total)
+                            : Boolean(manualAmounts);
                         invoiceButton.classList.toggle(`${UI_PREFIX}-btn--attention`, changed);
+                        invoiceButton.title = changed
+                            ? (order.invoiceCreatedAt ? 'Orange: Betrag weicht vom zuletzt erstellten Beleg ab – Beleg neu erstellen' : 'Orange: Beträge wurden manuell überschrieben (✏️ Beträge)')
+                            : 'Beleg dieser Bestellung erstellen';
                         invoiceButton.style.backgroundColor = changed ? '' : order.invoiceCreatedAt ? '#b5e941' : '';
                         invoiceButton.style.color = !changed && order.invoiceCreatedAt ? '#1d4b00' : '';
                         const text = order.invoiceCreatedAt
@@ -3722,9 +3944,12 @@
                 );
                 return bar;
             }
+            const settingsBtn = mk('⚙️', 'Einstellungen & gespeicherte Felder dieser Konversation', icon, () => openSettings());
+            // ⚙️ direkt neben „Prüfen“ (Rückmeldung 29.11.2026)
             bar.append(
                 mk('📄 PDF-Export', 'PDF mit Nachrichtenverlauf, Anzeige & Bildern erstellen', '', () => run()),
-                mk('📝 Prüfen', 'Felder vor dem Export prüfen/ändern', ghost, () => run({ review: true }))
+                mk('📝 Prüfen', 'Felder vor dem Export prüfen/ändern', ghost, () => run({ review: true })),
+                settingsBtn
             );
             if (caps.articleFromChat) {
                 bar.append(mk('📄 Artikeldetails', 'Artikeldaten ohne Nachrichtenverlauf als PDF exportieren', ghost, () => run({ articleOnly: true })));
@@ -3736,10 +3961,9 @@
                     mk('📊', 'Verkaufsbericht (PDF + Excel)', icon, () => openReport('sales'))
                 );
             }
-            const settingsBtn = mk('⚙️', 'Einstellungen & gespeicherte Felder', icon, () => openSettings());
             const convInvoiceBtn = config.adapter.orderFromMeta ? mk('🧾 Beleg', 'Rechnung (Verkauf) bzw. Kaufbeleg (Kauf) im Rechnungslayout erstellen', ghost, () => createConversationInvoice()) : null;
             if (convInvoiceBtn) bar.append(convInvoiceBtn);
-            bar.append(mk('🧩', 'Nicht zugeordnete Felder anzeigen', icon, () => openUnmappedFields()), backupButton(), settingsBtn);
+            bar.append(mk('🧩', 'Nicht zugeordnete Felder anzeigen', icon, () => openUnmappedFields()), backupButton());
             const badge = document.createElement('span');
             badge.className = `${UI_PREFIX}-badge`;
             bar.append(badge);
@@ -3861,6 +4085,9 @@ ${signature}`;
         moneyFieldValue,
         normalizeListedShipping,
         kleinanzeigenFieldRules,
+        paypalFee,
+        kleinanzeigenPriceCompute,
+        hashText,
         normalizeGermanLocation,
         formatKleinanzeigenLocation,
         kleinanzeigenOrderFromMeta,

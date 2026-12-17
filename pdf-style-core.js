@@ -1,18 +1,18 @@
 /**
  * PdfSharedTheme – Core-Stylesheet (pdfmake) für alle Marktplatz-PDFs: Tokens, Schriften, Emojis, Datum, Geld, Links, Tabellen, Galerie, Fußzeile.
- * Version: 4.7.1
+ * Version: 4.8.0
  *
  * Wird von pdf-style-article.js (Artikel), pdf-style-chat.js (Nachrichten) und pdf-style-invoice.js (Rechnung, Berichte) genutzt.
  * Öffentliche Funktionen hängen an window.PdfSharedTheme, gemeinsame Bausteine für die anderen Stylesheets an window.PdfSharedTheme._ .
  * Ablauf/DB/Settings/Toast liegen in marketplace-export-core.js; Datenmodell siehe specs/001-marketplace-pdf-export/plan.md.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-core.js?v=4.7.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-core.js?v=4.8.0
  */
 (function (global) {
     'use strict';
 
-    const LIB_VERSION = '4.7.1';
+    const LIB_VERSION = '4.8.0';
 
     const MONTH_SHORT_DE = Object.freeze([
         'Jan.', 'Feb.', 'Mär.', 'Apr.', 'Mai', 'Jun.',
@@ -837,15 +837,18 @@
     /**
      * Formatiert ein Datum + relative Altersangabe ("09.12.2014 (vor 11 Jahren)" bzw. "28.10.2026 (vor 2 Tagen)").
      */
-    function formatDateWithRelativeAge(rawDateStr, mode = 'days') {
+    function formatDateWithRelativeAge(rawDateStr, mode = 'days', untilDateStr = '') {
         if (!rawDateStr || rawDateStr === 'n/a') return 'n/a';
         const parsed = parseAnyDateParts(rawDateStr);
         if (!parsed || !parsed.hasDate) return String(rawDateStr).trim();
 
         const target = new Date(parsed.year, parsed.monthIndex, parsed.day, 0, 0, 0, 0);
-        const now = new Date();
+        // Chat-Tabelle: nur bis zum Transaktionsdatum zählen (Rückmeldung 16.12.2026), sonst bis heute
+        const until = untilDateStr && untilDateStr !== 'n/a' ? parseAnyDateParts(untilDateStr) : null;
+        const now = until && until.hasDate ? new Date(until.year, until.monthIndex, until.day) : new Date();
         const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
         const diffDays = Math.max(0, Math.floor((today.getTime() - target.getTime()) / 86400000));
+        if (until && until.hasDate && mode === 'days') return `${parsed.numericDate} (${diffDays === 1 ? '1 Tag' : `${diffDays} Tage`} vor der Transaktion)`;
 
         let label = '';
         if (mode === 'activeSince') {
@@ -1107,7 +1110,7 @@
             const measured = Math.ceil(measureTextWidthPt(stripTrailingColon(plainOf(rawLabel)), fontSize, true) * 1.08 + padX * 2 + 4);
             if (measured > labelWidth) labelWidth = measured;
         }
-        labelWidth = Math.min(Math.round(totalTableWidth * 0.55), labelWidth);
+        labelWidth = Math.min(Math.round(totalTableWidth * (options.maxLabelRatio || 0.55)), labelWidth);
 
         const singleLineHeightPt = +(fontSize * 1.17 * lineHeight).toFixed(2);
         const availLabelW = Math.max(30, labelWidth - padX * 2);
