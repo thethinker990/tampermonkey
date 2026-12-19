@@ -1,11 +1,11 @@
 /**
  * PdfSharedTheme – Rechnungs-Stylesheet: Rechnung (DIN 5008 Form B, hochkant), Verkaufs- und Kaufbericht (quer).
- * Version: 4.8.0
+ * Version: 4.9.0
  *
  * Geschäftsdokumente ohne Chat-Bausteine; setzt pdf-style-core.js voraus.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.8.0
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.9.0
  */
 (function (global) {
     'use strict';
@@ -114,7 +114,8 @@
         const footer = `${META_LABELS.EXPORTED_AT} ${inv.exportedAt} mit ${inv.scriptLabel}`;
         const documentLabel = inv.documentLabel || (inv.purchase ? 'Kaufbeleg' : 'Rechnung');
         const idLabel = o.idLabel || 'Bestellnummer';
-        const subject = `${inv.brandPrefix === false ? '' : `${inv.brand}-`}${documentLabel} \u2022 ${o.idLabel || 'Bestellung'} ${o.orderId || 'n/a'}`;
+        // Kleinanzeigen: Anzeigen-ID nur noch in der Artikelzeile (Rückmeldung 18.12.2026)
+        const subject = `${inv.brandPrefix === false ? '' : `${inv.brand}-`}${documentLabel}${o.idLabel ? '' : ` \u2022 ${o.orderCount > 1 ? 'Bestellungen' : 'Bestellung'} ${o.orderId || 'n/a'}`}`;
         const logo = logoNode(inv.platform, { absolutePosition: { x: pageWidth - DIN.margins[2] - LOGO_WIDTH, y: DIN.logoTop } });
 
         const returnLine = [s.name, ...(s.lines || [])].filter(Boolean).join(' \u00b7 ');
@@ -134,12 +135,12 @@
         // Versandservice und -dienstleister sind dasselbe -> nur eine Zeile. Abholung: „Abholung am“ statt Versand/Zustellung.
         const paymentRow = ['Zahlungsart', o.paymentMethod ? valueOrLink(o.paymentMethod.label, o.paymentMethod.url) : ''];
         const orderTable = labelValueTable(o.idLabel ? [
-            [idLabel, valueOrLink(o.orderId, o.orderUrl)],
             paymentRow,
             [inv.purchase ? 'Gekauft am' : 'Verkauft am', o.soldDate],
-            ['Bezahlt am', o.paidDate]
+            ['Bezahlt am', o.paidDate],
+            ...(o.sellerInvoiceNumber ? [['Rechnungsnr. Verkäufer', o.sellerInvoiceNumber]] : [])
         ] : [
-            [idLabel, valueOrLink(o.orderId, o.orderUrl)],
+            [o.orderCount > 1 ? 'Bestellnummern' : idLabel, valueOrLink(o.orderId, o.orderCount > 1 ? '' : o.orderUrl)],
             ...(o.recordNumber ? [['Verkaufsprotokollnr.', o.recordNumber]] : []),
             [inv.purchase ? 'Gekauft am' : 'Verkauft am', o.soldDate],
             ['Bezahlt am', o.paidDate],
@@ -185,7 +186,7 @@
             ['Zwischensumme', a.subtotal, true],
             ['Erstattungen / Rabatt', neg(a.refund)],
             [`Versandkosten${inv.shippingActualLabel ? ` (${inv.shippingActualLabel})` : ''}`, neg(a.shippingActual)],
-            [inv.transactionFeeLabel || 'Transaktionsgebühren', neg(a.transactionFee)],
+            ['Transaktionsgebühren', neg(a.transactionFee)],
             ['Anzeigengebühren', neg(a.adFee)],
             ['Gesamtbetrag', a.total, true]
         ]).map(([label, cents, bold]) => [{ text: label, bold: Boolean(bold) }, { text: eur(cents), alignment: 'right', bold: Boolean(bold) }]);
@@ -204,8 +205,7 @@
                 unbreakable: true,
                 margin: [0, 16, 0, 0],
                 stack: [
-                    smallLabel('Empfangsnachweis'),
-                    { text: `Foto der Sendung${inv.receiptPhoto.addedAt ? `, hinzugefügt am ${inv.receiptPhoto.addedAt}` : ''} (Original als Anhang im PDF)`, fontSize: 8, color: muted, margin: [0, 0, 0, 4] },
+                    smallLabel('Versandnachweis – Foto der Sendung (Original im Anhang)'),
                     { image: inv.receiptPhoto.dataUrl, fit: [mm(90), mm(90)] }
                 ]
             } : null

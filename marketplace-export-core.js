@@ -1,19 +1,19 @@
 /**
  * MarketplaceExportCore – gemeinsame Ablauf-Bibliothek für alle Marktplatz-PDF-Exporter.
- * Version: 4.8.0
+ * Version: 4.9.0
  *
  * Verantwortung: Export-Pipeline, IndexedDB (Overrides je Konversation), Einstellungs-/Feld-Popup,
  * Toasts, HTTP/Bilder, Übersetzung (DeepL -> lokales LLM), Ollama-Client, PDF-Auslieferung.
  * Darstellung macht PdfSharedTheme (pdf-style-*.js), Seiten-Auslesen der jeweilige Adapter.
  *
  * Einbindung (Reihenfolge: pdfmake, vfs_fonts, pdf-lib, [xlsx], pdf-style-core, -article, -chat, [-invoice], Core):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.8.0
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.9.0
  * Benötigte Grants im Userscript: GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_listValues
  */
 (function (global) {
     'use strict';
 
-    const VERSION = '4.8.0';
+    const VERSION = '4.9.0';
     const DB_NAME = 'MarketplacePdfExport';
     const DB_VERSION = 3;
     const UI_PREFIX = 'mpe';
@@ -772,6 +772,22 @@
         return `${s.length.toString(36)}-${h.toString(36)}`;
     }
 
+    /** Kennung einer Nachricht (stabil über Exporte, solange Zeitstempel und Inhalt gleich sind) – zum Ausblenden einzelner Nachrichten. */
+    const messageKey = (m) => hashText([m.timestamp || m.date || '', m.kind || 'text', m.isOwn ? 1 : 0, m.text || m.title || '', (m.images || []).length].join('|'));
+    const messageDay = (m) => {
+        const hit = /(\d{1,2}\.\d{1,2}\.\d{2,4})/.exec(`${m.timestamp || ''} ${m.date || ''}`);
+        return hit ? toIsoDate(normalizeDateInput(hit[1]) || '') : '';
+    };
+
+    /** Nachrichten ohne ausgeblendete und ohne die nach dem Stichtag (ISO, inklusive); Chatbilder nur der verbleibenden Nachrichten. */
+    function filterMessages(messages, chatImages, { hidden = [], cutoff = '' } = {}) {
+        const skip = new Set(hidden);
+        const kept = (messages || []).filter((m) => !skip.has(messageKey(m)) && !(cutoff && messageDay(m) && messageDay(m) > cutoff));
+        if (kept.length === (messages || []).length) return { messages: messages || [], chatImages: chatImages || [] };
+        const used = new Set(kept.flatMap((m) => m.images || []));
+        return { messages: kept, chatImages: (chatImages || []).filter((img) => used.has(img)) };
+    }
+
     /* ==========================================================================
      * FELD-SCHEMA (alles Abgerufene ist im Popup editierbar)
      * ========================================================================== */
@@ -848,42 +864,58 @@
         return findTrackingNumbers(texts)[0] || null;
     }
 
+    // group: Abschnitt im Prüfen-Dialog (Rückmeldung 18.12.2026): article, people, chat, money, document, other
     const LOCAL_FIELDS = [
-        { key: 'role', label: 'Eigene Rolle', type: 'select', options: [['BUYER', 'Käufer'], ['SELLER', 'Verkäufer']] },
-        { key: 'adStatus', label: 'Status-Zusatz im Titel (z. B. Gekauft, Gelöscht)' },
-        { key: 'adTitle', label: 'Anzeigentitel' },
-        { key: 'adId', label: 'Anzeigen-ID' },
-        { key: 'adUrl', label: 'Anzeigen-Link' },
-        { key: 'conversationId', label: 'Nachrichten-ID' },
-        { key: 'conversationUrl', label: 'Nachrichten-Link' },
-        { key: 'orderId', label: 'Bestellnummer', cap: 'orderId' },
-        { key: 'orderUrl', label: 'Bestellungs-Link', cap: 'orderId' },
-        { key: 'category', label: 'Kategorie' },
-        { key: 'adType', label: 'Anzeigentyp' },
-        { key: 'location', label: 'Ort' },
-        { key: 'createdAt', label: 'Eingestellt am (TT.MM.JJJJ)' },
-        { key: 'listedPrice', label: 'Preis (Anzeige)' },
-        { key: 'listedShipping', label: 'Versand (Anzeige)' },
-        { key: 'price', label: 'Preis (vereinbart)' },
-        { key: 'shipping', label: 'Versand (vereinbart)' },
-        { key: 'buyerProtection', label: 'Käuferschutz', cap: 'buyerProtection' },
-        { key: 'paymentMethod', label: 'Zahlungsart', type: 'select', options: PAYMENT_METHODS.map((p) => [p, p]), cap: 'paymentMethod' },
-        { key: 'trackingId', label: 'Sendungsverfolgungsnummer' },
-        { key: 'trackingCarrier', label: 'Versanddienstleister', type: 'select', options: CARRIERS.map((c) => [c, c || '–']) },
-        { key: 'returnTrackingId', label: 'Rücksende-Sendungsnummer (leer = keine Rücksendung, „n/a“ = Rücksendung ohne Nummer)' },
-        { key: 'buyerName', label: 'Käufername' },
-        { key: 'buyerAddress', label: 'Anschrift des Käufers (für die Rechnung, eine Zeile je Adresszeile)', type: 'textarea', rows: 3, cap: 'conversationInvoice' },
-        { key: 'sellerAddress', label: 'Anschrift des Verkäufers (für den Beleg; leer = Artikelstandort)', type: 'textarea', rows: 3, cap: 'conversationInvoice' },
-        { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ, für die Rechnung)', cap: 'conversationInvoice' },
-        { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ, für die Rechnung)', cap: 'conversationInvoice' },
-        { key: 'buyerUrl', label: 'Käufer-Link' },
-        { key: 'sellerName', label: 'Verkäufername' },
-        { key: 'sellerUrl', label: 'Verkäufer-Link' },
-        { key: 'sellerType', label: 'Verkäufer-Typ' },
-        { key: 'sellerActiveSince', label: 'Verkäufer aktiv seit (TT.MM.JJJJ)' },
-        { key: 'transactionDate', label: 'Transaktionsdatum für Dateiname (TT.MM.JJJJ)' },
-        { key: 'attributesText', label: 'Artikelmerkmale (eine Zeile je „Name: Wert“)', type: 'textarea', rows: 6 },
-        { key: 'description', label: 'Beschreibung', type: 'textarea', rows: 6 }
+        { key: 'role', label: 'Eigene Rolle', type: 'select', options: [['BUYER', 'Käufer'], ['SELLER', 'Verkäufer']], group: 'people' },
+        { key: 'adStatus', label: 'Status-Zusatz im Titel (z. B. Verkauft, Reserviert)', group: 'article' },
+        { key: 'adTitle', label: 'Anzeigentitel', group: 'article' },
+        { key: 'adId', label: 'Anzeigen-ID', group: 'article' },
+        { key: 'adUrl', label: 'Anzeigen-Link (automatisch aus der ID)', type: 'readonly', group: 'article' },
+        { key: 'conversationId', label: 'Nachrichten-ID', group: 'chat' },
+        { key: 'conversationUrl', label: 'Nachrichten-Link', group: 'chat' },
+        { key: 'orderId', label: 'Bestellnummer', cap: 'orderId', group: 'chat' },
+        { key: 'orderUrl', label: 'Bestellungs-Link', cap: 'orderId', group: 'chat' },
+        { key: 'category', label: 'Kategorie', group: 'article' },
+        { key: 'adType', label: 'Anzeigentyp', group: 'article' },
+        { key: 'location', label: 'Artikelstandort', group: 'article' },
+        { key: 'createdAt', label: 'Eingestellt am (TT.MM.JJJJ)', group: 'article' },
+        { key: 'listedPrice', label: 'Preis (Anzeige)', group: 'money' },
+        { key: 'listedShipping', label: 'Versand (Anzeige)', group: 'money' },
+        { key: 'price', label: 'Preis (vereinbart)', group: 'money' },
+        { key: 'quantity', label: 'Stückzahl', cap: 'conversationInvoice', group: 'money' },
+        { key: 'shipping', label: 'Versand (vereinbart)', group: 'money' },
+        { key: 'buyerProtection', label: 'Käuferschutz', cap: 'buyerProtection', group: 'money' },
+        { key: 'transactionFee', label: 'Transaktionsgebühren', cap: 'conversationInvoice', group: 'money' },
+        { key: 'adFee', label: 'Anzeigengebühren', cap: 'conversationInvoice', group: 'money' },
+        { key: 'refund', label: 'Erstattungen / Rabatt', cap: 'conversationInvoice', group: 'money' },
+        { key: 'trackingId', label: 'Sendungsnummer', group: 'document' },
+        { key: 'paymentMethod', label: 'Zahlungsart', type: 'select', options: PAYMENT_METHODS.map((p) => [p, p]), cap: 'paymentMethod', group: 'document' },
+        { key: 'trackingCarrier', label: 'Versandunternehmen', type: 'select', options: CARRIERS.map((c) => [c, c || '–']), group: 'document' },
+        { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ)', cap: 'conversationInvoice', group: 'document' },
+        { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', cap: 'conversationInvoice', group: 'document' },
+        { key: 'transactionDate', label: 'Transaktionsdatum für Dateiname (TT.MM.JJJJ)', group: 'document' },
+        { key: 'returnTrackingId', label: 'Rücksende-Sendungsnummer (leer = keine Rücksendung, „n/a“ = Rücksendung ohne Nummer)', group: 'other' },
+        { key: 'buyerName', label: 'Nutzername des Käufers', group: 'people', side: 'BUYER' },
+        { key: 'buyerRealName', label: 'Name des Käufers', cap: 'conversationInvoice', group: 'people', side: 'BUYER' },
+        { key: 'buyerUrl', label: 'Profil-Link des Käufers', group: 'people', side: 'BUYER' },
+        { key: 'buyerAddress', label: 'Anschrift des Käufers (eine Zeile je Adresszeile)', type: 'textarea', rows: 3, cap: 'conversationInvoice', group: 'people', side: 'BUYER' },
+        { key: 'sellerName', label: 'Nutzername des Verkäufers', group: 'people', side: 'SELLER' },
+        { key: 'sellerRealName', label: 'Name des Verkäufers', cap: 'conversationInvoice', group: 'people', side: 'SELLER' },
+        { key: 'sellerUrl', label: 'Profil-Link des Verkäufers', group: 'people', side: 'SELLER' },
+        { key: 'sellerAddress', label: 'Anschrift des Verkäufers (eine Zeile je Adresszeile)', type: 'textarea', rows: 3, cap: 'conversationInvoice', group: 'people', side: 'SELLER' },
+        { key: 'sellerType', label: 'Verkäufer-Typ', group: 'people', side: 'SELLER' },
+        { key: 'sellerInvoiceNumber', label: 'Rechnungsnummer des Verkäufers', cap: 'conversationInvoice', group: 'people', side: 'SELLER' },
+        { key: 'sellerActiveSince', label: 'Verkäufer aktiv seit (TT.MM.JJJJ)', group: 'people', side: 'SELLER' },
+        { key: 'attributesText', label: 'Artikelmerkmale (eine Zeile je „Name: Wert“)', type: 'textarea', rows: 6, group: 'article' },
+        { key: 'description', label: 'Beschreibung', type: 'textarea', rows: 6, group: 'article' }
+    ];
+    const FIELD_GROUPS = [
+        ['article', '1. Artikel'],
+        ['people', '2. Verkäufer / Käufer'],
+        ['chat', '3. Chat'],
+        ['money', '4. Preis / Transaktion'],
+        ['document', '5. Dokument'],
+        ['other', '6. Sonstiges']
     ];
 
     const attributesToText = (attrs) => (Array.isArray(attrs) ? attrs.map((a) => `${a.name}: ${a.value}`).join('\n') : '');
@@ -904,11 +936,13 @@
 
     /**
      * Felder, die bei Verschenken bzw. Abholung nicht nötig sind (werden im Formular deaktiviert und nicht als fehlend gemeldet).
-     * Rückgabe: Liste der Schlüssel; `reasons[schlüssel]` nennt den Grund (Popup/Tooltip im Formular).
+     * Rückgabe: Liste der Schlüssel; `reasons[schlüssel]` nennt den Grund (Popup/Tooltip im Formular), `hidden` = ausgeblendete Felder.
+     * ctx (optional): { settings, roleAuto, locationFromOwn } aus dem Prüfen-Dialog.
      */
-    function kleinanzeigenFieldRules(v) {
+    function kleinanzeigenFieldRules(v, ctx = {}) {
         const off = [];
         const reasons = {};
+        const hidden = [];
         const mark = (keys, reason) => keys.forEach((k) => { off.push(k); reasons[k] = reasons[k] || reason; });
         const withShipping = /mit versand/i.test(String(v.adType || ''));
         if (isGiveaway(v.adType)) {
@@ -916,11 +950,35 @@
             if (!withShipping) mark(['listedShipping', 'shipping', 'trackingId', 'trackingCarrier'], 'Zu verschenken ohne Versand');
         }
         if ((isPickup(v.listedShipping) && !isNa(v.listedShipping) && !withShipping) || isPickup(v.shipping) || v.paymentMethod === 'Bar bei Abholung') {
-            mark(['buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId', 'deliveredDate'], 'Abholung bzw. „Bar bei Abholung“: kein Versand, kein Käuferschutz');
+            mark(['buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId', 'deliveredDate', 'shippingActual', 'shippingProduct'], 'Abholung bzw. „Bar bei Abholung“: kein Versand, keine Versandkosten, kein Käuferschutz');
         }
+        if (ctx.settings && v.paymentMethod && !isNa(v.paymentMethod) && !paymentFeeEnabled(ctx.settings, v.paymentMethod, v.role)) {
+            mark(['buyerProtection'], `Zahlungsart „${v.paymentMethod}“: ${v.role === 'BUYER' ? 'kein Käuferschutz' : 'keine Gebühr'} (Einstellungen → Zahlungsarten); auf dem Beleg steht 0,00 EUR`);
+        }
+        if (ctx.roleAuto) mark(['role'], 'automatisch erkannt (wer die Konversation beginnt, ist Käufer)');
+        if (ctx.locationFromOwn && v.role === 'SELLER') mark(['location'], 'eigene Anschrift aus den Einstellungen');
+        if (v.role === 'BUYER') hidden.push('adFee', 'acquiredAt', 'acquiredFrom', 'acquisitionPrice', 'originalInvoiceNumber', 'saleReason', 'shippingActual', 'shippingProduct');
+        else hidden.push('receiptPhoto');
+        if (v.role !== 'BUYER' || !/gewerb/i.test(String(v.sellerType || ''))) hidden.push('sellerInvoiceNumber');
         const result = Array.from(new Set(off));
         result.reasons = reasons;
+        result.hidden = hidden;
         return result;
+    }
+
+    // Zahlungsarten mit Gebühr je Rolle (Einstellungen, Rückmeldung 18.12.2026): Käuferschutz zahlt der Käufer, Gebühr trägt der Verkäufer
+    const DEFAULT_KA_PAYMENT_METHODS = [
+        { name: 'Direktzahlung', buyerFee: true, sellerFee: false },
+        { name: 'PayPal', buyerFee: false, sellerFee: true },
+        { name: 'PayPal Family&Friends', buyerFee: false, sellerFee: false },
+        { name: 'Überweisung', buyerFee: false, sellerFee: false },
+        { name: 'Bar bei Abholung', buyerFee: false, sellerFee: false }
+    ];
+    const paymentMethodList = (settings = {}) => (Array.isArray(settings.paymentMethods) && settings.paymentMethods.length ? settings.paymentMethods : DEFAULT_KA_PAYMENT_METHODS);
+    /** Fällt für diese Zahlungsart in dieser Rolle eine Gebühr bzw. ein Käuferschutz an? Unbekannte Zahlungsarten: nein. */
+    function paymentFeeEnabled(settings, method, role) {
+        const m = paymentMethodList(settings).find((p) => p.name.toLowerCase() === String(method || '').trim().toLowerCase());
+        return Boolean(m && (role === 'BUYER' ? m.buyerFee : m.sellerFee));
     }
 
     const DEFAULT_PAYPAL_FEE = { fixed: '0,35', percent: '2,49' };
@@ -952,8 +1010,14 @@
         }
         const price = out.price !== undefined ? cents(out.price) : cents(values.price);
         const feeOpen = isNa(values.buyerProtection) || !String(values.buyerProtection || '').trim() || isAuto('buyerProtection');
-        if (values.role === 'SELLER' && /^paypal$/i.test(String(values.paymentMethod || '').trim()) && price !== null && feeOpen) {
+        if (values.role === 'SELLER' && /paypal/i.test(String(values.paymentMethod || '')) && paymentFeeEnabled(settings, values.paymentMethod, 'SELLER') && price !== null && feeOpen) {
             out.buyerProtection = fmt(paypalFee(price + ship, settings));
+        }
+        // Kauf: Anschrift des Verkäufers aus Name + Artikelstandort vorschlagen, solange nichts Eigenes eingetragen ist (Rückmeldung 18.12.2026)
+        if (values.role === 'BUYER' && Object.prototype.hasOwnProperty.call(values, 'sellerAddress') && (!String(values.sellerAddress || '').trim() || isAuto('sellerAddress'))) {
+            const name = [values.sellerRealName, String(values.sellerName || '').replace(/\s*\([^)]*\)\s*$/, '')].find((n) => n && !isNa(n)) || '';
+            const lines = [name, isNa(values.location) ? '' : values.location].map((l) => cleanText(l)).filter(Boolean);
+            if (lines.length > 1) out.sellerAddress = lines.join('\n');
         }
         return out;
     }
@@ -991,15 +1055,21 @@
         const role = meta.role === 'BUYER' ? 'BUYER' : 'SELLER';
         const giveaway = isGiveaway(meta.adType);
         const price = giveaway ? 0 : toCents(meta.price, true);
-        if (price === null) throw new Error('Vereinbarter Preis unbekannt – bitte im ⚙️-Popup „Preis (vereinbart)“ eintragen');
-        const pickup = isPickup(meta.shipping) || meta.paymentMethod === 'Bar bei Abholung' || (isPickup(meta.listedShipping) && !/\d/.test(String(meta.shipping || '')));
+        if (price === null) throw new Error('Vereinbarter Preis unbekannt – bitte im Dialog „📝 Prüfen“ unter „4. Preis / Transaktion“ eintragen');
+        const pickup = isPickup(meta.shipping) || meta.paymentMethod === 'Bar bei Abholung' || (isPickup(meta.listedShipping) && !/\d/.test(String(meta.shipping || '')) && !/^inkl/i.test(String(meta.shipping || '')));
         const shipping = pickup ? 0 : toCents(meta.shipping, true) || 0;
         const paypal = /^paypal$/i.test(String(meta.paymentMethod || '').trim());
-        // PayPal (Verkäufer): Gebühr vom empfangenen Betrag (Artikel + Versand), wenn nicht manuell eingetragen
-        const fee = toCents(meta.buyerProtection, true) ?? (paypal && role === 'SELLER' && !pickup ? paypalFee(price + shipping, settings) : 0);
+        // Käuferschutz bzw. Zahlungsgebühr nur, wenn die Zahlungsart sie in dieser Rolle vorsieht (Einstellungen), sonst 0 statt „n/a“
+        const feeEnabled = paymentFeeEnabled(settings, meta.paymentMethod, role) && !pickup;
+        const fee = feeEnabled ? toCents(meta.buyerProtection, true) ?? (paypal && role === 'SELLER' ? paypalFee(price + shipping, settings) : 0) : 0;
+        const extraFee = toCents(meta.transactionFee, true) || 0;
+        const adFee = role === 'SELLER' ? toCents(meta.adFee, true) || 0 : 0;
+        const refund = toCents(meta.refund, true) || 0;
+        const quantity = Math.max(1, parseInt(meta.quantity, 10) || 1);
         const date = toIsoDate(meta.transactionDate) || '';
         const nameOf = (s) => (isNa(s) ? '' : cleanText(String(s || '').replace(/\s*\([^)]*\)\s*$/, '')));
         const linesOf = (s) => (isNa(s) ? [] : String(s || '').split(/\r?\n/).map(cleanText).filter(Boolean));
+        const realName = (real, user) => (!isNa(real) && cleanText(real)) || nameOf(user);
         const base = {
             orderId: adId,
             platform: 'kleinanzeigen',
@@ -1015,24 +1085,28 @@
             shippingCarrier: pickup || isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
             trackingId: isNa(meta.trackingId) ? '' : meta.trackingId || '',
             paymentMethod: pickup && (isNa(meta.paymentMethod) || !meta.paymentMethod) ? 'Bar bei Abholung' : isNa(meta.paymentMethod) ? '' : meta.paymentMethod || '',
-            items: [{ itemId: adId, title: meta.adTitle || 'n/a', quantity: 1, unitPrice: price, total: price, imageUrl }]
+            items: [{ itemId: adId, title: meta.adTitle || 'n/a', quantity, unitPrice: Math.round(price / quantity), total: price, imageUrl }]
         };
         if (role === 'BUYER') {
-            // Verkäuferanschrift = eingetragene Anschrift, sonst Artikelstandort; eigene Anschrift aus „Anschrift des Käufers“
-            const sellerAddress = linesOf(meta.sellerAddress);
+            // Verkäuferanschrift = eingetragene Anschrift (erste Zeile = Name entfällt), sonst Artikelstandort; eigene Anschrift aus den Einstellungen
+            const sellerName = realName(meta.sellerRealName, meta.sellerName);
+            const given = linesOf(meta.sellerAddress);
+            const sellerAddress = given.length && sellerName && given[0].toLowerCase() === sellerName.toLowerCase() ? given.slice(1) : given;
             return {
                 ...base,
-                seller: { name: nameOf(meta.sellerName), username: '', address: sellerAddress.length ? sellerAddress : linesOf(meta.location) },
+                seller: { name: sellerName, username: '', address: sellerAddress.length ? sellerAddress : linesOf(meta.location) },
+                sellerInvoiceNumber: /gewerb/i.test(String(meta.sellerType || '')) && !isNa(meta.sellerInvoiceNumber) ? cleanText(meta.sellerInvoiceNumber || '') : '',
                 ownAddress: linesOf(meta.buyerAddress),
-                paid: { total: price + shipping + (!paypal ? fee : 0), shipping }
+                paid: { total: price + shipping + fee + extraFee, shipping, refund }
             };
         }
         return {
             ...base,
-            buyer: { name: nameOf(meta.buyerName) },
+            buyer: { name: realName(meta.buyerRealName, meta.buyerName) },
             address: linesOf(meta.buyerAddress),
-            paid: { shipping, refund: 0 },
-            fees: { transactionFee: paypal ? fee : 0, adFee: 0 },
+            paid: { shipping, refund },
+            // Käuferschutz-/Zahlungsgebühr und weitere Transaktionsgebühren erscheinen zusammen als „Transaktionsgebühren“
+            fees: { transactionFee: fee + extraFee, adFee },
             shippingActual: pickup || (giveaway && !shipping) ? { cents: 0, carrier: '', product: pickup ? 'Abholung' : 'kein Versand', source: 'auto' } : null
         };
     }
@@ -1139,7 +1213,7 @@
         toast(`🗑️ ${deleted} Anzeige(n) gelöscht, ${expired.length - deleted} weitere 6 Monate behalten.`, { type: 'success', timeoutMs: 6000 });
         return { deleted, kept: expired.length - deleted };
     }
-    const MONEY_FIELDS = new Set(['listedPrice', 'listedShipping', 'price', 'shipping', 'buyerProtection']);
+    const MONEY_FIELDS = new Set(['listedPrice', 'listedShipping', 'price', 'shipping', 'buyerProtection', 'transactionFee', 'adFee', 'refund']);
     const textToAttributes = (txt) => String(txt || '').split(/\r?\n/).map((l) => {
         const i = l.indexOf(':');
         return i > 0 ? { name: l.slice(0, i).trim(), value: l.slice(i + 1).trim() } : null;
@@ -1156,7 +1230,14 @@
             .${UI_PREFIX}-btn{display:inline-flex;align-items:center;gap:4px;border-radius:16px;padding:6px 12px;font:600 12.5px/1.2 system-ui,-apple-system,Segoe UI,sans-serif;cursor:pointer;white-space:nowrap;border:1px solid ${c.primaryBorder || c.primary};background:${c.primary};color:${c.primaryText}}
             .${UI_PREFIX}-bar .${UI_PREFIX}-btn{padding:3px 10px;font-size:12px;border-radius:14px;min-height:0;height:auto;line-height:1.2}
             .${UI_PREFIX}-bar .${UI_PREFIX}-btn--icon{width:26px;height:26px;padding:0}
-            .${UI_PREFIX}-reason{position:absolute;left:0;top:100%;z-index:5;margin-top:2px;max-width:320px;background:#1e293b;color:#fff;padding:6px 8px;border-radius:6px;font:12px/1.35 system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.25);pointer-events:none}
+            .${UI_PREFIX}-reason{position:absolute;left:0;top:100%;z-index:5;margin-top:2px;max-width:320px;background:#1e293b;color:#fff;padding:6px 22px 6px 8px;border-radius:6px;font:12px/1.35 system-ui,sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.25);cursor:pointer}
+            .${UI_PREFIX}-reason::after{content:'✕';position:absolute;right:6px;top:5px;font-size:11px;opacity:.7}
+            .${UI_PREFIX}-sticky{position:sticky;top:-18px;z-index:6;margin:-18px -20px 8px;padding:6px 20px;background:#f3f4f6;border-bottom:1px solid #e5e7eb;font:600 12.5px/1.3 system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:10px 10px 0 0}
+            .${UI_PREFIX}-version{margin-right:auto;font:11px system-ui,sans-serif;color:#6b7280}
+            .${UI_PREFIX}-drop{outline:2px dashed #0ea5e9;outline-offset:2px;background:#f0f9ff}
+            .${UI_PREFIX}-msglist{max-height:220px;overflow:auto;border:1px solid #d1d5db;border-radius:5px;background:#fff;padding:4px 6px}
+            .${UI_PREFIX}-msglist label{display:flex;gap:6px;align-items:flex-start;font-size:11.5px;padding:2px 0;border-bottom:1px solid #f3f4f6}
+            .${UI_PREFIX}-msglist label.${UI_PREFIX}-cut{opacity:.45}
             .${UI_PREFIX}-btn[disabled]{opacity:.6;cursor:progress}
             .${UI_PREFIX}-btn--ghost{background:#f3f4f6;color:#111827;border-color:#d1d5db}
             .${UI_PREFIX}-btn--icon{width:30px;height:30px;padding:0;justify-content:center;border-radius:50%}
@@ -1259,6 +1340,9 @@
         return { close: () => el.remove(), element: el };
     }
 
+    /** Datumseingabe: nach zwei Ziffern für Tag bzw. Monat folgt automatisch der Punkt. */
+    const dateAutoDot = (v) => (/^\d{2}$|^\d{1,2}\.\d{2}$/.test(String(v)) ? `${v}.` : String(v));
+
     /**
      * Datumsfeld: freie Eingabe (z. B. „1.1.26“ -> „01.01.2026“ beim Verlassen) plus Kalender-Knopf (native Auswahl).
      * get() liefert TT.MM.JJJJ bzw. bei ungültiger Eingabe den Rohtext (Prüfung beim Speichern).
@@ -1293,6 +1377,12 @@
             input.title = bad ? 'Ungültiges Datum – bitte TT.MM.JJJJ' : '';
         };
         input.addEventListener('blur', check);
+        // „01“ -> „01.“, „01.10“ -> „01.10.“ (nur beim Tippen, nicht beim Löschen; Rückmeldung 18.12.2026)
+        input.addEventListener('input', (ev) => {
+            if (ev.inputType && !/^insert/.test(ev.inputType)) return;
+            const next = dateAutoDot(input.value);
+            if (next !== input.value) input.value = next;
+        });
         button.addEventListener('click', () => {
             const iso = toIsoDate(normalizeDateInput(input.value) || '');
             picker.value = iso || '';
@@ -1316,19 +1406,21 @@
      * sections: [{ title, hint, fields: [{ key, label, type, options, value, original, wide, hint, missing }] }]
      * buttons:  [{ label, value, primary }]  -> Promise<{ button, values }> bzw. null bei Abbruch
      */
-    function openForm({ title, hint, sections, buttons, validate, rules, compute }) {
+    function openForm({ title, hint, sections, buttons, validate, rules, compute, stickyTitle, footerNote, wide }) {
         return new Promise((resolve) => {
             document.getElementById(`${UI_PREFIX}-modal`)?.remove();
             const overlay = document.createElement('div');
             overlay.id = `${UI_PREFIX}-modal`;
             overlay.className = `${UI_PREFIX}-overlay`;
             const modal = document.createElement('div');
-            modal.className = `${UI_PREFIX}-modal`;
-            modal.innerHTML = `<h3>${escapeHtml(title)}</h3>${hint ? `<p class="${UI_PREFIX}-hint">${escapeHtml(hint)}</p>` : ''}`;
+            modal.className = `${UI_PREFIX}-modal${wide ? ` ${UI_PREFIX}-modal--wide` : ''}`;
+            // schmale, fixierte Titelzeile: um welchen Artikel geht es (Rückmeldung 18.12.2026)
+            modal.innerHTML = `${stickyTitle ? `<div class="${UI_PREFIX}-sticky" title="${escapeHtml(stickyTitle)}">${escapeHtml(stickyTitle)}</div>` : ''}<h3>${escapeHtml(title)}</h3>${hint ? `<p class="${UI_PREFIX}-hint">${escapeHtml(hint)}</p>` : ''}`;
             const inputs = new Map();
             const setters = new Map();
             const wraps = new Map();
             const pairs = [];
+            const sectionBoxes = [];
 
             for (const sec of sections) {
                 const box = document.createElement('div');
@@ -1350,45 +1442,212 @@
                         wraps.set(f.key, lab);
                         continue;
                     }
-                    if (f.type === 'image') {
-                        // Foto (JPEG/PNG, unverändert gespeichert); f.onPick(photo, {set, status}) z. B. für die Texterkennung
+                    if (f.type === 'image' || f.type === 'images') {
+                        // Foto(s) (JPEG/PNG, unverändert gespeichert), auch per Drag & Drop; f.onPick(photo, {set, status}) z. B. für die Texterkennung
+                        const multi = f.type === 'images';
                         const box = document.createElement('div');
                         box.className = `${UI_PREFIX}-field ${UI_PREFIX}-field--wide`;
                         box.appendChild(document.createTextNode(f.label));
-                        let current = f.value || null;
-                        const preview = document.createElement('img');
-                        preview.style.cssText = 'max-width:160px;max-height:120px;border:1px solid #d1d5db;border-radius:4px;margin-top:4px';
+                        let current = multi ? [...(Array.isArray(f.value) ? f.value : [])] : f.value || null;
+                        const previews = document.createElement('div');
+                        previews.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px';
                         const status = document.createElement('span');
                         status.className = `${UI_PREFIX}-hint`;
                         const file = document.createElement('input');
                         file.type = 'file';
                         file.accept = 'image/jpeg,image/png';
+                        file.multiple = multi;
                         file.setAttribute('aria-label', f.label);
+                        const dropHint = document.createElement('span');
+                        dropHint.className = `${UI_PREFIX}-hint`;
+                        dropHint.textContent = multi ? 'oder Bilder hierher ziehen' : 'oder Foto hierher ziehen';
                         const remove = document.createElement('button');
                         remove.type = 'button';
                         remove.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
-                        remove.textContent = '✕ Foto entfernen';
+                        remove.textContent = multi ? '✕ Alle entfernen' : '✕ Foto entfernen';
+                        const list = () => (multi ? current : current ? [current] : []);
                         const show = () => {
-                            preview.hidden = !current;
-                            remove.hidden = !current;
-                            if (current) preview.src = current.dataUrl;
+                            previews.replaceChildren(...list().map((img) => {
+                                const el = document.createElement('img');
+                                el.src = img.dataUrl;
+                                el.title = img.filename || '';
+                                el.style.cssText = `max-width:${multi ? 90 : 160}px;max-height:${multi ? 70 : 120}px;border:1px solid #d1d5db;border-radius:4px`;
+                                return el;
+                            }));
+                            remove.hidden = !list().length;
                         };
-                        file.addEventListener('change', async () => {
-                            const picked = file.files && file.files[0];
-                            if (!picked) return;
-                            if (!/^image\/(jpeg|png)$/.test(picked.type)) { status.textContent = 'Bitte ein JPEG- oder PNG-Foto wählen.'; return; }
-                            if (picked.size > 12 * 1024 * 1024) { status.textContent = 'Foto ist größer als 12 MB – bitte verkleinern.'; return; }
-                            current = { dataUrl: await blobToDataUrl(picked), filename: picked.name, mimeType: picked.type, addedAt: new Date().toISOString() };
+                        const accept = async (files) => {
+                            for (const picked of Array.from(files || []).slice(0, multi ? 30 : 1)) {
+                                if (!/^image\/(jpeg|png)$/.test(picked.type)) { status.textContent = 'Bitte JPEG- oder PNG-Bilder wählen.'; continue; }
+                                if (picked.size > 12 * 1024 * 1024) { status.textContent = 'Bild ist größer als 12 MB – bitte verkleinern.'; continue; }
+                                const photo = { dataUrl: await blobToDataUrl(picked), filename: picked.name, mimeType: picked.type, addedAt: new Date().toISOString() };
+                                if (multi) current.push(photo);
+                                else current = photo;
+                                status.textContent = '';
+                                if (f.onPick) await f.onPick(photo, { set: (key, v) => setters.get(key)?.(v), status: (t) => { status.textContent = t; } });
+                            }
                             show();
-                            status.textContent = '';
-                            if (f.onPick) await f.onPick(current, { set: (key, v) => setters.get(key)?.(v), status: (t) => { status.textContent = t; } });
+                        };
+                        file.addEventListener('change', () => { void accept(file.files); });
+                        box.addEventListener('dragover', (ev) => { ev.preventDefault(); box.classList.add(`${UI_PREFIX}-drop`); });
+                        box.addEventListener('dragleave', () => box.classList.remove(`${UI_PREFIX}-drop`));
+                        box.addEventListener('drop', (ev) => {
+                            ev.preventDefault();
+                            box.classList.remove(`${UI_PREFIX}-drop`);
+                            void accept(ev.dataTransfer && ev.dataTransfer.files);
                         });
-                        remove.addEventListener('click', () => { current = null; file.value = ''; status.textContent = ''; show(); });
+                        remove.addEventListener('click', () => { current = multi ? [] : null; file.value = ''; status.textContent = ''; show(); });
                         show();
-                        box.append(file, preview, remove, status);
+                        if (f.hint) status.textContent = f.hint;
+                        box.append(file, dropHint, previews, remove, status);
                         grid.appendChild(box);
                         inputs.set(f.key, () => current);
                         wraps.set(f.key, box);
+                        continue;
+                    }
+                    if (f.type === 'messages') {
+                        // Nachrichten einzeln aus dem Export nehmen; Haken = im PDF (Rückmeldung 18.12.2026)
+                        const box = document.createElement('div');
+                        box.className = `${UI_PREFIX}-field ${UI_PREFIX}-field--wide`;
+                        box.appendChild(document.createTextNode(f.label));
+                        const listBox = document.createElement('div');
+                        listBox.className = `${UI_PREFIX}-msglist`;
+                        const hidden = new Set(f.value || []);
+                        const boxes = (f.messages || []).map((m) => {
+                            const lab = document.createElement('label');
+                            const cb = document.createElement('input');
+                            cb.type = 'checkbox';
+                            cb.checked = !hidden.has(m.key);
+                            cb.dataset.key = f.key;
+                            const text = document.createElement('span');
+                            text.textContent = `${m.date ? `${m.date} · ` : ''}${m.own ? 'Ich' : 'Partner'}: ${m.text}`;
+                            lab.append(cb, text);
+                            lab.dataset.day = m.day || '';
+                            listBox.appendChild(lab);
+                            return { m, cb, lab };
+                        });
+                        box.appendChild(listBox);
+                        grid.appendChild(box);
+                        inputs.set(f.key, () => boxes.filter((b) => !b.cb.checked).map((b) => b.m.key));
+                        // Stichtag (falls vorhanden) graut spätere Nachrichten aus
+                        setters.set(`${f.key}:cutoff`, (iso) => boxes.forEach((b) => b.lab.classList.toggle(`${UI_PREFIX}-cut`, Boolean(iso && b.m.day && b.m.day > iso))));
+                        wraps.set(f.key, box);
+                        continue;
+                    }
+                    if (f.type === 'paymentTable') {
+                        // Zahlungsarten mit Haken „Käuferschutz (als Käufer)“ / „Gebühr (als Verkäufer)“
+                        const box = document.createElement('div');
+                        box.className = `${UI_PREFIX}-field ${UI_PREFIX}-field--wide`;
+                        box.appendChild(document.createTextNode(f.label));
+                        const table = document.createElement('table');
+                        table.className = `${UI_PREFIX}-rates-table`;
+                        table.innerHTML = '<thead><tr><th>Zahlungsart</th><th>Käuferschutz (als Käufer)</th><th>Gebühr (als Verkäufer)</th><th></th></tr></thead>';
+                        const body = document.createElement('tbody');
+                        const rowsOf = [];
+                        const addRow = (r) => {
+                            const tr = document.createElement('tr');
+                            const name = document.createElement('input');
+                            name.defaultValue = r.name || '';
+                            name.setAttribute('aria-label', 'Zahlungsart');
+                            const buyer = document.createElement('input');
+                            buyer.type = 'checkbox';
+                            buyer.checked = Boolean(r.buyerFee);
+                            buyer.setAttribute('aria-label', 'Käuferschutz als Käufer');
+                            const seller = document.createElement('input');
+                            seller.type = 'checkbox';
+                            seller.checked = Boolean(r.sellerFee);
+                            seller.setAttribute('aria-label', 'Gebühr als Verkäufer');
+                            const del = document.createElement('button');
+                            del.type = 'button';
+                            del.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
+                            del.textContent = '✕';
+                            const row = { name, buyer, seller };
+                            del.addEventListener('click', () => { tr.remove(); rowsOf.splice(rowsOf.indexOf(row), 1); });
+                            [name, buyer, seller, del].forEach((el) => { const td = document.createElement('td'); td.appendChild(el); tr.appendChild(td); });
+                            body.appendChild(tr);
+                            rowsOf.push(row);
+                        };
+                        (f.value || []).forEach(addRow);
+                        table.appendChild(body);
+                        const add = document.createElement('button');
+                        add.type = 'button';
+                        add.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
+                        add.textContent = '+ Zahlungsart';
+                        add.addEventListener('click', () => addRow({ name: '' }));
+                        box.append(table, add);
+                        grid.appendChild(box);
+                        inputs.set(f.key, () => rowsOf.map((r) => ({ name: cleanText(r.name.value), buyerFee: r.buyer.checked, sellerFee: r.seller.checked })).filter((r) => r.name));
+                        wraps.set(f.key, box);
+                        continue;
+                    }
+                    if (f.type === 'category' && Array.isArray(f.categories) && f.categories.length) {
+                        // Haupt- und Unterkategorie als Auswahl; Wert „Haupt > Unter“ (Liste von kleinanzeigen.de/s-kategorien.html)
+                        const wrap = document.createElement('div');
+                        wrap.className = `${UI_PREFIX}-field`;
+                        wrap.appendChild(document.createTextNode(f.label));
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex;gap:6px';
+                        const [mainVal, subVal] = String(value).split(/\s*(?:>|→)\s*/);
+                        const main = document.createElement('select');
+                        const sub = document.createElement('select');
+                        main.dataset.key = f.key;
+                        sub.dataset.key = f.key;
+                        main.setAttribute('aria-label', `${f.label} (Hauptkategorie)`);
+                        sub.setAttribute('aria-label', `${f.label} (Unterkategorie)`);
+                        const fill = (sel, names, val) => {
+                            const opts = [['', '–'], ...names.map((n) => [n, n])];
+                            if (val && !names.includes(val)) opts.push([val, val]);
+                            sel.replaceChildren(...opts.map(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; return o; }));
+                            sel.value = val || '';
+                        };
+                        const subsOf = (name) => (f.categories.find((c) => c.name === name) || { subs: [] }).subs;
+                        fill(main, f.categories.map((c) => c.name), isNa(mainVal) ? '' : mainVal || '');
+                        fill(sub, subsOf(main.value), subVal || '');
+                        main.addEventListener('change', () => fill(sub, subsOf(main.value), ''));
+                        row.append(main, sub);
+                        wrap.appendChild(row);
+                        if (f.original !== undefined && String(f.original) !== String(value)) wrap.classList.add(`${UI_PREFIX}-field--changed`);
+                        wrap.dataset.original = f.original ?? '';
+                        grid.appendChild(wrap);
+                        inputs.set(f.key, () => (main.value ? [main.value, sub.value].filter(Boolean).join(' > ') : String(value || '')));
+                        wraps.set(f.key, wrap);
+                        continue;
+                    }
+                    if (f.type === 'choiceAmount') {
+                        // Auswahl + Betrag in einer Zeile (z. B. Versand: Abholung / inkl. / Euro); Betrag nur bei „Euro“
+                        const wrap = document.createElement('div');
+                        wrap.className = `${UI_PREFIX}-field`;
+                        wrap.appendChild(document.createTextNode(f.label));
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex;gap:6px';
+                        const sel = document.createElement('select');
+                        const amount = document.createElement('input');
+                        sel.dataset.key = f.key;
+                        amount.dataset.key = f.key;
+                        sel.setAttribute('aria-label', `${f.label} (Art)`);
+                        amount.setAttribute('aria-label', `${f.label} (Betrag)`);
+                        amount.autocomplete = 'off';
+                        amount.placeholder = 'Betrag';
+                        for (const [v, l] of f.choices) { const o = document.createElement('option'); o.value = v; o.textContent = l; sel.appendChild(o); }
+                        const split = f.classify || ((raw) => {
+                            const s = String(raw ?? '').trim();
+                            const choice = f.choices.find(([v]) => v !== f.amountChoice && s && s.toLowerCase().startsWith(v.toLowerCase()));
+                            return choice ? [choice[0], ''] : [f.amountChoice, isNa(s) ? '' : s];
+                        });
+                        const [c0, a0] = split(value);
+                        sel.value = c0;
+                        amount.value = a0;
+                        const sync = () => { amount.dataset.off = sel.value !== f.amountChoice ? '1' : ''; amount.disabled = sel.value !== f.amountChoice; amount.style.background = amount.disabled ? '#e5e7eb' : ''; };
+                        sel.addEventListener('change', sync);
+                        sync();
+                        row.append(sel, amount);
+                        wrap.appendChild(row);
+                        if (f.original !== undefined && String(f.original) !== String(value)) wrap.classList.add(`${UI_PREFIX}-field--changed`);
+                        wrap.dataset.original = f.original ?? '';
+                        grid.appendChild(wrap);
+                        inputs.set(f.key, () => (sel.value === f.amountChoice ? amount.value.trim() : sel.value));
+                        setters.set(f.key, (v) => { const [c, a] = split(v); sel.value = c; amount.value = a; sync(); });
+                        wraps.set(f.key, wrap);
                         continue;
                     }
                     if (f.type === 'pair') {
@@ -1425,6 +1684,7 @@
                     }
                     const wrap = document.createElement('label');
                     wrap.className = `${UI_PREFIX}-field${f.wide || f.type === 'textarea' ? ` ${UI_PREFIX}-field--wide` : ''}${f.missing ? ` ${UI_PREFIX}-field--missing` : ''}`;
+                    if (f.missing) wrap.dataset.missing = '1';
                     wrap.appendChild(document.createTextNode(f.label));
                     wraps.set(f.key, wrap);
                     wrap.dataset.original = f.original ?? '';
@@ -1458,6 +1718,10 @@
                         input.type = f.type === 'password' ? 'password' : 'text';
                         input.value = value;
                         input.autocomplete = 'off';
+                        if (f.type === 'readonly') {
+                            input.readOnly = true;
+                            input.style.background = '#e5e7eb';
+                        }
                         if (f.placeholder) input.placeholder = f.placeholder;
                         if (f.suggestions && f.suggestions.length) {
                             // frühere Einträge zum Auswählen (Klick zeigt die Liste, sofern der Browser showPicker kennt)
@@ -1483,26 +1747,34 @@
                 }
                 box.appendChild(grid);
                 modal.appendChild(box);
+                sectionBoxes.push({ box, keys: sec.fields.map((f) => f.key) });
             }
 
-            // Abhängige Felder (z. B. „Zu verschenken“ -> Preis/Versand) deaktivieren; Werte bleiben erhalten
+            // Abhängige Felder (z. B. „Zu verschenken“ -> Preis/Versand) deaktivieren; Werte bleiben erhalten.
+            // Klick auf ein graues Feld schaltet es frei (Rückmeldung 18.12.2026); manuell geänderte Felder sind von Anfang an frei.
             const reasons = new Map();
+            const unlocked = new Set();
+            wraps.forEach((wrap, key) => { if (wrap.classList.contains(`${UI_PREFIX}-field--changed`)) unlocked.add(key); });
             const valuesNow = () => { const values = {}; inputs.forEach((getter, key) => { values[key] = getter(); }); return values; };
             const applyRules = () => {
                 reasons.clear();
                 if (rules) {
                     const list = rules(valuesNow());
                     const off = new Set(list);
+                    const hidden = new Set(list.hidden || []);
                     wraps.forEach((wrap, key) => {
-                        const disabled = off.has(key);
+                        const disabled = off.has(key) && !unlocked.has(key);
                         wrap.querySelectorAll('input,select,textarea,button').forEach((el) => {
-                            el.disabled = disabled;
-                            // Firefox leitet Klicks auf deaktivierte Felder nicht weiter -> Klick geht an die Zelle (Begründung)
+                            el.disabled = disabled || el.dataset.off === '1';
+                            // Firefox leitet Klicks auf deaktivierte Felder nicht weiter -> Klick geht an die Zelle (Freischalten)
                             el.style.pointerEvents = disabled ? 'none' : '';
                         });
                         wrap.style.opacity = disabled ? '0.45' : '';
-                        if (disabled) reasons.set(key, `Grau: ${(list.reasons && list.reasons[key]) || 'für diese Art der Übergabe nicht nötig'} – der Wert bleibt gespeichert.`);
+                        wrap.style.display = hidden.has(key) ? 'none' : '';
+                        wrap.classList.toggle(`${UI_PREFIX}-field--missing`, !disabled && wrap.dataset.missing === '1');
+                        if (disabled) reasons.set(key, `Grau: ${(list.reasons && list.reasons[key]) || 'für diese Art der Übergabe nicht nötig'} – Klick schaltet das Feld frei.`);
                     });
+                    for (const s of sectionBoxes) s.box.style.display = s.keys.length && s.keys.every((k) => hidden.has(k)) ? 'none' : '';
                 }
                 for (const p of pairs) {
                     const derived = p.source === p.first ? p.second : p.first;
@@ -1547,22 +1819,48 @@
             modal.addEventListener('change', (ev) => { runCompute(ev.target.dataset && ev.target.dataset.key); applyRules(); });
             runCompute(pairs[0] ? pairs[0].first.dataset.key : '');
             applyRules();
-            // Klick auf markiertes/graues Feld: kleines Popup mit dem Grund (Tooltip zusätzlich über title)
+            // Klick auf graues Feld: freischalten. Klick auf markiertes Feld: kleines Popup mit dem Grund (Tooltip zusätzlich über title).
+            // Das Popup schließt per Klick (ohne in das Feld darunter durchzuklicken) und bei jedem Klick auf ein anderes Feld.
+            const closeBubble = () => modal.querySelector(`.${UI_PREFIX}-reason`)?.remove();
             modal.addEventListener('click', (ev) => {
-                const wrap = ev.target instanceof Element ? ev.target.closest(`.${UI_PREFIX}-field`) : null;
-                if (!wrap || !wrap.dataset.reason) return;
-                modal.querySelector(`.${UI_PREFIX}-reason`)?.remove();
+                const target = ev.target instanceof Element ? ev.target : null;
+                if (target && target.closest(`.${UI_PREFIX}-reason`)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    closeBubble();
+                    return;
+                }
+                closeBubble();
+                const wrap = target ? target.closest(`.${UI_PREFIX}-field`) : null;
+                if (!wrap) return;
+                const key = [...wraps.entries()].find(([, w]) => w === wrap)?.[0];
+                if (key && reasons.has(key)) {
+                    unlocked.add(key);
+                    applyRules();
+                    wrap.querySelector('input:not([type=hidden]),select,textarea')?.focus();
+                    return;
+                }
+                if (!wrap.dataset.reason) return;
                 const bubble = document.createElement('div');
                 bubble.className = `${UI_PREFIX}-reason`;
                 bubble.setAttribute('role', 'status');
+                bubble.title = 'Klicken zum Schließen';
                 bubble.textContent = wrap.dataset.reason;
+                // Klick auf das Popup schließt es; der Fokus bleibt im Feld (kein „Durchklicken“)
+                bubble.addEventListener('mousedown', (e) => e.preventDefault());
                 wrap.style.position = 'relative';
                 wrap.appendChild(bubble);
-                setTimeout(() => bubble.remove(), 6000);
             });
+            modal.addEventListener('focusin', (ev) => { if (!(ev.target instanceof Element && ev.target.closest(`.${UI_PREFIX}-reason`))) closeBubble(); });
 
             const bar = document.createElement('div');
             bar.className = `${UI_PREFIX}-buttons`;
+            if (footerNote) {
+                const note = document.createElement('span');
+                note.className = `${UI_PREFIX}-version`;
+                note.textContent = footerNote;
+                bar.appendChild(note);
+            }
             const close = (result) => {
                 overlay.remove();
                 resolve(result);
@@ -2074,6 +2372,8 @@
         ['adFee', 'Anzeigengebühren']
     ];
     const PURCHASE_FIELDS = [['itemsTotal', 'Artikelpreis'], ['shipping', 'Versandkosten'], ['fees', 'Gebühren (z. B. Käuferschutz; Rabatt negativ)'], ['refund', 'Erstattung']];
+    // Kleinanzeigen: diese Beträge stehen seit 4.9.0 in den Konversationsfeldern (Prüfen-Dialog), nicht mehr als Bestell-Überschreibung
+    const LEGACY_AMOUNT_KEYS = ['itemsTotal', 'shippingCharged', 'refund', 'transactionFee', 'adFee', 'shipping', 'fees', 'total'];
     // leer bzw. „unbekannt“ = unbekannt (Rückmeldung 29.11.2026); Bericht und Excel zeigen dann „unbekannt“
     const ACQUISITION_FIELDS = [
         { key: 'acquiredAt', label: 'Erworben am (TT.MM.JJJJ)', type: 'date', hint: 'leer oder „unbekannt“ = unbekannt' },
@@ -2151,8 +2451,8 @@
                 itemTitles,
                 fullRefund: Boolean(values.fullRefund)
             };
-            if (Object.prototype.hasOwnProperty.call(values, 'receiptPhoto')) next.receiptPhoto = values.receiptPhoto || null;
         }
+        if (buyer && Object.prototype.hasOwnProperty.call(values, 'receiptPhoto')) next.receiptPhoto = values.receiptPhoto || null;
         if (buyer) {
             const amounts = computePurchaseAmounts({ ...next, purchaseEdits: { ...next.purchaseEdits, fullRefund: false } });
             if (amounts.refund > amounts.grossTotal) throw new Error('Der Erstattungsbetrag darf den ursprünglichen Gesamtbetrag nicht übersteigen.');
@@ -2581,7 +2881,7 @@
                         { key: 'sellerAddress', label: 'Anschrift des Verkäufers', type: 'textarea', value: (effective.seller?.address || []).join('\n') },
                         {
                             key: 'receiptPhoto',
-                            label: '📷 Foto von Paket/Brief (Empfangsnachweis im Kaufbeleg; Absender wird ausgelesen)',
+                            label: '📷 Versandnachweis: Foto von Paket/Brief (Absender wird ausgelesen)',
                             type: 'image',
                             value: order.receiptPhoto || null,
                             onPick: async (photo, ui) => {
@@ -2610,7 +2910,7 @@
                 }] : []),
                 ...(!purchase ? [{
                     title: 'Versand & Zustellung (leer = Wert der eBay-Seite)',
-                    hint: 'Fehlt die Zustellung (z. B. Sendungsverfolgung der Post defekt), hier ein Datum eintragen – auf der Rechnung steht dann „manuell eingetragen“.',
+                    hint: 'Fehlt die Zustellung (z. B. Sendungsverfolgung der Post defekt), hier ein Datum eintragen.',
                     fields: [
                         { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ)', type: 'date', value: dateDe(effectiveDates(order).shippedDate), original: dateDe(order.shippedDate) },
                         { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', type: 'date', value: dateDe(effectiveDates(order).deliveredDate), original: dateDe(order.deliveredDate) }
@@ -2645,7 +2945,7 @@
         if (effectiveDates(order).deliveredDate) return order;
         const answer = await openForm({
             title: `📦 Bestellung ${order.orderId} ist nicht als zugestellt bestätigt`,
-            hint: `Zustelldatum eintragen (auf der Rechnung als „manuell eingetragen“ gekennzeichnet) oder die Rechnung trotzdem ohne Zustelldatum erstellen.${isPostShipment(order) ? ` Deutsche-Post-Nachforschung: ${POST_INQUIRY_URL}` : ''}`,
+            hint: `Zustelldatum eintragen oder die Rechnung trotzdem ohne Zustelldatum erstellen.${isPostShipment(order) ? ` Deutsche-Post-Nachforschung: ${POST_INQUIRY_URL}` : ''}`,
             sections: [{ title: 'Zustellung', fields: [{ key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', type: 'date', value: '' }] }],
             buttons: [{ label: 'Abbrechen', value: null }, { label: 'Ja, ohne Zustelldatum erstellen', value: 'force' }, { label: 'Datum speichern und erstellen', value: 'save', primary: true }],
             validate: (button, values) => {
@@ -2664,14 +2964,21 @@
         return next;
     }
 
-    /** Fehlende tatsächliche Versandkosten automatisch ermitteln, im Zweifel Popup. Liefert die (ggf. aktualisierte) Bestellung oder null bei Abbruch. */
-    async function ensureShippingActual(order) {
+    /**
+     * Fehlende tatsächliche Versandkosten automatisch ermitteln, im Zweifel Popup (eBay) bzw. Hinweis (Kleinanzeigen: Tarif steht im Prüfen-Dialog).
+     * Liefert die (ggf. aktualisierte) Bestellung oder null bei Abbruch.
+     */
+    async function ensureShippingActual(order, { interactive = true } = {}) {
         if (order.shippingActual || (order.overrides && order.overrides.shippingActual !== undefined)) return order;
         const s = suggestShippingActual(order, await getShippingRates());
         if (s.ok) {
             const next = { ...order, shippingActual: s.value };
             await dbPut('orders', next);
             return next;
+        }
+        if (!interactive) {
+            toast(`⚠️ Versandkosten unbekannt (${s.reason}) – im Dialog „📝 Prüfen“ unter „4. Preis / Transaktion“ den Versandtarif wählen.`, { type: 'warn', sticky: true });
+            return order;
         }
         return openOrderEditor(order, `⚠️ ${s.reason}.`);
     }
@@ -2720,13 +3027,14 @@
                 shippingCarrier: order.shippingCarrier,
                 trackingId: order.trackingId,
                 trackingUrl: order.trackingId && CARRIER_TRACKING_URLS[carrier] ? CARRIER_TRACKING_URLS[carrier](order.trackingId) : '',
-                shippedDate: dateDe(dates.shippedDate) + (dates.shippedManual ? ' (manuell eingetragen)' : ''),
-                deliveredDate: dates.deliveredDate ? dateDe(dates.deliveredDate) + (dates.deliveredManual ? ' (manuell eingetragen)' : '') : (purchase ? '' : 'nicht bestätigt')
+                // „(manuell eingetragen)“ entfällt auf dem Beleg (Rückmeldung 18.12.2026)
+                shippedDate: dateDe(dates.shippedDate),
+                deliveredDate: dates.deliveredDate ? dateDe(dates.deliveredDate) : (purchase ? '' : 'nicht bestätigt'),
+                sellerInvoiceNumber: order.sellerInvoiceNumber || ''
             },
             items: (order.items || []).map((i) => ({ ...i, itemUrl: ctx.itemUrl ? ctx.itemUrl(i.itemId) : '' })),
             amounts: a,
-            receiptPhoto: purchase && order.receiptPhoto && order.receiptPhoto.dataUrl ? { dataUrl: order.receiptPhoto.dataUrl, addedAt: dateDe(String(order.receiptPhoto.addedAt || '').slice(0, 10)) } : null,
-            transactionFeeLabel: order.platform === 'kleinanzeigen' && /^paypal$/i.test(String(order.paymentMethod || '')) ? 'PayPal-Gebühr (Käuferschutz)' : '',
+            receiptPhoto: purchase && order.receiptPhoto && order.receiptPhoto.dataUrl ? { dataUrl: order.receiptPhoto.dataUrl } : null,
             shippingActualLabel: sa && sa.product ? [sa.carrier, sa.product].filter(Boolean).join(' ') : ''
         };
     }
@@ -2876,19 +3184,23 @@
      * EXPORTER (Ablauf-Steuerung)
      * ========================================================================== */
 
+    // group: Abschnitt der Einstellungsseite (Zahnrad in der Kopfzeile bzw. Tampermonkey-Menü, Rückmeldung 18.12.2026)
+    const SETTINGS_GROUPS = [['own', '👤 Eigene Angaben'], ['documents', '🧾 Belege & Zahlungsarten'], ['links', '🔗 Links'], ['services', '🔑 Dienste (API-Schlüssel, KI)'], ['export', '📄 Export']];
     const COMMON_GLOBAL_FIELDS = [
-        { key: 'ownFullName', label: 'Eigener Klarname' },
-        { key: 'ownAddress', label: 'Absenderadresse für Rechnungen/Belege (ohne Name)', type: 'textarea', rows: 3 },
-        { key: 'privateSaleNote', label: 'Hinweis auf der Rechnung (z. B. Privatverkauf, leer = kein Hinweis)', type: 'textarea', rows: 3 },
-        { key: 'deeplKey', label: 'DeepL-API-Key', type: 'password' },
-        { key: 'ollamaUrl', label: 'Ollama-Endpunkt' },
-        { key: 'ollamaModel', label: 'Ollama-Modell' },
-        { key: 'ollamaVisionModel', label: 'Ollama-Bildmodell für Sendungsnummern in Chatbildern und Absender auf Paketfotos (leer = nur Tesseract.js, nur Kleinanzeigen)' },
-        { key: 'deliveryMode', label: 'Nach dem Erstellen', type: 'select', options: [['download', 'Nur herunterladen'], ['open', 'Nur im Tab öffnen'], ['both', 'Herunterladen und öffnen']] },
-        { key: 'invoiceSaveAs', label: 'Rechnungen/Kaufbelege: „Speichern unter“ fragen (nur diese Dateien; Tampermonkey: Download-Modus „Browser-API“, .pdf in der Whitelist)', type: 'checkbox' },
-        { key: 'useLlm', label: 'Lokales LLM (Ollama) als Fallback/Analyse nutzen', type: 'checkbox' },
-        { key: 'attachOriginals', label: 'Originalbilder als PDF-Anhang einbetten', type: 'checkbox' },
-        { key: 'reviewBeforeExport', label: 'Vor jedem Export das Feld-Popup zeigen', type: 'checkbox' }
+        { key: 'ownFullName', label: 'Eigener Klarname', group: 'own' },
+        { key: 'ownAddress', label: 'Eigene Anschrift für Rechnungen/Belege (ohne Name)', type: 'textarea', rows: 3, group: 'own' },
+        { key: 'privateSaleNote', label: 'Hinweis auf der Rechnung (z. B. Privatverkauf, leer = kein Hinweis)', type: 'textarea', rows: 3, group: 'documents' },
+        { key: 'adUrlPrefix', label: 'Anzeigen-Link: Text vor der ID', group: 'links' },
+        { key: 'adUrlSuffix', label: 'Anzeigen-Link: Text nach der ID (meist leer)', group: 'links' },
+        { key: 'deeplKey', label: 'DeepL-API-Key', type: 'password', group: 'services' },
+        { key: 'ollamaUrl', label: 'Ollama-Endpunkt', group: 'services' },
+        { key: 'ollamaModel', label: 'Ollama-Modell', group: 'services' },
+        { key: 'ollamaVisionModel', label: 'Ollama-Bildmodell für Sendungsnummern in Chatbildern und Absender auf Paketfotos (leer = nur Tesseract.js)', group: 'services' },
+        { key: 'useLlm', label: 'Lokales LLM (Ollama) als Fallback/Analyse nutzen', type: 'checkbox', group: 'services' },
+        { key: 'deliveryMode', label: 'Nach dem Erstellen', type: 'select', options: [['download', 'Nur herunterladen'], ['open', 'Nur im Tab öffnen'], ['both', 'Herunterladen und öffnen']], group: 'export' },
+        { key: 'invoiceSaveAs', label: 'Rechnungen/Kaufbelege: „Speichern unter“ fragen (nur diese Dateien; Tampermonkey: Download-Modus „Browser-API“, .pdf in der Whitelist)', type: 'checkbox', group: 'export' },
+        { key: 'attachOriginals', label: 'Originalbilder als PDF-Anhang einbetten', type: 'checkbox', group: 'export' },
+        { key: 'reviewBeforeExport', label: 'Vor jedem Export das Feld-Popup zeigen', type: 'checkbox', group: 'export' }
     ];
 
     const COMMON_DEFAULTS = {
@@ -2932,13 +3244,22 @@
 
         function finalizeMeta(meta) {
             const m = { ...meta };
+            const s = store.get();
+            // Anzeigen-Link immer aus der ID (Präfix/Suffix in den Einstellungen), nicht je Artikel editierbar
+            if (/^\d+$/.test(String(m.adId || '')) && s.adUrlPrefix) m.adUrl = `${s.adUrlPrefix}${m.adId}${s.adUrlSuffix || ''}`;
             m.trackingCarrier = normalizeCarrier(m.trackingCarrier) || (isNa(m.trackingId) ? '' : detectCarrier(m.trackingId));
             if (!isNa(m.trackingId) && CARRIER_TRACKING_URLS[m.trackingCarrier]) m.trackingUrl = CARRIER_TRACKING_URLS[m.trackingCarrier](m.trackingId);
             else m.trackingUrl = '';
             m.returnTrackingId = String(m.returnTrackingId || '').trim();
             m.returnTrackingCarrier = m.returnTrackingId && !isNa(m.returnTrackingId) ? detectCarrier(m.returnTrackingId) : '';
             m.returnTrackingUrl = CARRIER_TRACKING_URLS[m.returnTrackingCarrier] ? CARRIER_TRACKING_URLS[m.returnTrackingCarrier](m.returnTrackingId) : '';
-            return config.adapter.finalizeMeta ? config.adapter.finalizeMeta(m, store.get()) : m;
+            // Anzeige im PDF: „Nutzername (Name)“
+            for (const side of ['buyer', 'seller']) {
+                const user = m[`${side}Name`];
+                const real = cleanText(m[`${side}RealName`] || '');
+                if (real && !isNa(real) && !String(user || '').toLowerCase().includes(real.toLowerCase())) m[`${side}Name`] = isNa(user) || !user ? real : `${user} (${real})`;
+            }
+            return config.adapter.finalizeMeta ? config.adapter.finalizeMeta(m, s) : m;
         }
 
         function mergeRecord(extraction, record) {
@@ -2949,73 +3270,253 @@
             }
             const attributes = overrides.attributesText !== undefined ? textToAttributes(overrides.attributesText) : extraction.attributes || [];
             const description = overrides.description !== undefined ? overrides.description : extraction.description || '';
-            return { meta: finalizeMeta(meta), attributes, description, overrides };
+            return { meta: finalizeMeta(meta), raw: meta, attributes, description, overrides };
         }
 
-        async function openEditor({ extraction, record, mode }) {
+        /** Einstellungsseite (Zahnrad in der Kopfzeile bzw. Tampermonkey-Menü): alle globalen Angaben, gruppiert. */
+        async function openGlobalSettings() {
             const settings = store.get();
-            const merged = extraction ? mergeRecord(extraction, record) : null;
-            const sections = [{
-                title: '🌐 Global (für alle Konversationen dieses Skripts)',
-                fields: globalFieldDefs.map((f) => ({ ...f, value: settings[f.key] }))
-            }];
-            if (merged) {
-                const extractedVals = { ...extraction.meta, attributesText: attributesToText(extraction.attributes), description: extraction.description || '' };
-                const current = { ...merged.meta, attributesText: attributesToText(merged.attributes), description: merged.description };
-                sections.push({
-                    title: '📄 Diese Konversation / Anzeige (wird in der lokalen Datenbank gespeichert)',
-                    hint: 'Orange = manuell geändert (gilt auch für künftige Exporte). Rot = fehlt (n/a).',
-                    fields: localFieldDefs.map((f) => {
-                        const display = (value) => config.platform === 'kleinanzeigen' && MONEY_FIELDS.has(f.key) ? moneyFieldValue(value) : value ?? '';
-                        return { ...f, value: display(current[f.key]), original: display(extractedVals[f.key]), missing: isNa(current[f.key]) };
-                    })
-                });
-            } else {
-                sections.push({ title: '📄 Diese Konversation', hint: 'Noch keine Daten für diese Konversation. Nutze „📝 Prüfen“, um die Felder vor dem Export zu sehen und zu ändern.', fields: [] });
-            }
-            const buttons = [{ label: 'Abbrechen', value: null }];
-            if (merged) buttons.push({ label: 'Konversation zurücksetzen', value: 'reset' });
-            // gespeicherte Beleg-Angaben (Beträge, Erwerb, Verkaufsgrund) auch aus ⚙️ erreichbar (Rückmeldung 16.12.2026)
-            const invoiceOrder = merged && config.adapter.orderFromMeta && /^\d+$/.test(String(merged.meta.adId || '')) ? await dbGet('orders', String(merged.meta.adId)) : null;
-            if (invoiceOrder) buttons.push({ label: '✏️ Beträge & Erwerb', value: 'amounts' });
-            buttons.push({ label: 'Speichern', value: 'save', primary: mode !== 'export' });
-            if (mode === 'export') buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: true });
-
+            const sections = SETTINGS_GROUPS.map(([group, title]) => ({
+                title,
+                fields: globalFieldDefs.filter((f) => (f.group || 'export') === group).map((f) => ({ ...f, value: settings[f.key] }))
+            })).filter((s) => s.fields.length);
             const answer = await openForm({
-                title: `⚙️ ${config.scriptName} – Einstellungen & Felder (v${config.scriptVersion})`,
+                title: `⚙️ Einstellungen – ${config.scriptName}`,
+                hint: 'Gilt für alle Konversationen und Belege dieses Skripts. Felder einzelner Konversationen stehen im Dialog „📝 Prüfen“.',
                 sections,
-                buttons,
-                rules: config.fieldRules,
-                compute: config.formCompute ? (values, source, isAuto) => config.formCompute(values, source, { ...store.get(), ...values }, isAuto) : null
+                wide: true,
+                footerNote: `v${config.scriptVersion} · Bibliotheken v${VERSION}`,
+                buttons: [{ label: 'Abbrechen', value: null }, { label: '🚚 Versandkosten-Tabelle', value: 'rates' }, { label: 'Speichern', value: 'save', primary: true }]
             });
             if (!answer) return null;
-            if (answer.button === 'amounts') {
-                await editOrder(invoiceOrder.orderId);
-                return { action: 'amounts' };
-            }
-            const nextSettings = { ...settings };
-            for (const f of globalFieldDefs) if (answer.values[f.key] !== undefined) nextSettings[f.key] = answer.values[f.key];
-            store.set(nextSettings);
+            const next = { ...settings };
+            for (const f of globalFieldDefs) if (answer.values[f.key] !== undefined) next[f.key] = answer.values[f.key];
+            store.set(next);
+            if (answer.button === 'rates') await openShippingRatesEditor();
+            toast('💾 Einstellungen gespeichert.', { type: 'success', timeoutMs: 3000 });
             // Eingestellte KI-Modelle installiert? Sonst konkreter Hinweis (z. B. „ollama pull qwen3-vl:8b“)
-            void checkOllamaModels(nextSettings).then((errors) => {
+            void checkOllamaModels(next).then((errors) => {
                 if (errors.length) toast('⚠️ Lokale KI (Ollama) nicht vollständig nutzbar', { type: 'warn', sticky: true, list: errors });
             });
+            return next;
+        }
 
-            if (!merged) return { action: answer.button };
-            const overrides = {};
-            if (answer.button !== 'reset') {
-                const extractedVals = { ...extraction.meta, attributesText: attributesToText(extraction.attributes), description: extraction.description || '' };
+        /** „Konversation zurücksetzen“: Auswahl, welche manuellen Werte bleiben (Rückmeldung 18.12.2026). null = Abbruch. */
+        async function chooseKeptOverrides(record) {
+            const overrides = (record && record.overrides) || {};
+            const fields = localFieldDefs.filter((f) => overrides[f.key] !== undefined).map((f) => ({ key: f.key, label: `${f.label}: ${String(overrides[f.key]).replace(/\s+/g, ' ').slice(0, 60) || 'leer'}`, type: 'checkbox', value: false }));
+            if ((record && record.hiddenMessages && record.hiddenMessages.length) || (record && record.messageCutoff)) fields.push({ key: '__messages', label: 'Ausgeblendete Nachrichten und Stichtag', type: 'checkbox', value: false });
+            if (!fields.length) return { overrides: {}, keepMessages: false };
+            const answer = await openForm({
+                title: '↩️ Konversation zurücksetzen',
+                hint: 'Angehakte Werte bleiben erhalten, alle anderen manuellen Änderungen werden verworfen (die ausgelesenen Werte gelten wieder).',
+                sections: [{ title: 'Behalten', fields }],
+                buttons: [{ label: 'Abbrechen', value: null }, { label: 'Zurücksetzen', value: 'reset', primary: true }]
+            });
+            if (!answer) return null;
+            return {
+                overrides: Object.fromEntries(Object.entries(overrides).filter(([k]) => answer.values[k])),
+                keepMessages: Boolean(answer.values.__messages)
+            };
+        }
+
+        /** Beleg-Angaben (Kleinanzeigen) aus dem Prüfen-Dialog in die Bestellung schreiben; Beträge kommen aus den Konversationsfeldern. */
+        async function saveConversationOrder(meta, record, orderValues) {
+            const fresh = await config.adapter.orderFromMeta(meta, record, store.get());
+            const { order } = await saveOrder(fresh);
+            // früher im Dialog „Beträge & Erwerb“ überschriebene Beträge stehen jetzt in den Konversationsfeldern
+            const clean = { ...order, overrides: { ...(order.overrides || {}) } };
+            for (const k of LEGACY_AMOUNT_KEYS) delete clean.overrides[k];
+            const next = applyOrderEdits(clean, orderValues);
+            if (orderValues.shippingProduct) next.shippingActual = { ...JSON.parse(orderValues.shippingProduct), source: 'manual' };
+            await dbPut('orders', next);
+            return next;
+        }
+
+        /**
+         * Prüfen-Dialog: alle Felder dieser Konversation in Gruppen (Artikel, Personen, Chat, Preis/Transaktion, Dokument, Sonstiges);
+         * bei Kleinanzeigen zusätzlich Beleg-Angaben (Versandkosten, Erwerb, Fotos). mode: 'save' | 'export' | 'invoice'.
+         */
+        async function openEditor({ extraction, record, mode }) {
+            if (!extraction) {
+                await openGlobalSettings();
+                return null;
+            }
+            const settings = store.get();
+            const merged = mergeRecord(extraction, record);
+            const money = (key, value) => (config.platform === 'kleinanzeigen' && MONEY_FIELDS.has(key) ? moneyFieldValue(value) : value ?? '');
+            const extractedVals = { ...extraction.meta, attributesText: attributesToText(extraction.attributes), description: extraction.description || '' };
+            const current = { ...merged.raw, adUrl: merged.meta.adUrl, attributesText: attributesToText(merged.attributes), description: merged.description };
+            const orderCapable = Boolean(config.adapter.orderFromMeta) && /^\d+$/.test(String(merged.meta.adId || ''));
+            let order = orderCapable ? await dbGet('orders', String(merged.meta.adId)) : null;
+            if (orderCapable && !order) order = await Promise.resolve(config.adapter.orderFromMeta(merged.meta, record, settings)).catch(() => null);
+            if (order) {
+                // beim Beleg eingetragene Daten und frühere Beträge aus „Beträge & Erwerb“ hier sichtbar (Rückmeldung 18.12.2026)
+                const d = effectiveDates(order);
+                if (!isKnown(current.deliveredDate) && d.deliveredDate) current.deliveredDate = dateDe(d.deliveredDate);
+                if (!isKnown(current.shippedDate) && d.shippedDate) current.shippedDate = dateDe(d.shippedDate);
+                const ov = order.overrides || {};
+                const buyerOrder = order.role === 'BUYER';
+                const legacy = buyerOrder ? { itemsTotal: 'price', shipping: 'shipping', refund: 'refund' } : { itemsTotal: 'price', shippingCharged: 'shipping', refund: 'refund', adFee: 'adFee' };
+                for (const [from, to] of Object.entries(legacy)) if (ov[from] !== undefined && ov[from] !== null && !(merged.overrides || {})[to]) current[to] = eurInput(ov[from]);
+                const feeKey = buyerOrder ? 'fees' : 'transactionFee';
+                const autoFee = buyerOrder ? computePurchaseAmounts({ ...order, overrides: {} }).fees : (order.fees && order.fees.transactionFee) || 0;
+                if (ov[feeKey] !== undefined && ov[feeKey] !== null && !(merged.overrides || {}).transactionFee) current.transactionFee = eurInput(Math.max(0, ov[feeKey] - (autoFee || 0)));
+            }
+            const categories = config.adapter.loadCategories ? await config.adapter.loadCategories().catch(() => []) : [];
+            const extra = { article: [], people: [], chat: [], money: [], document: [], other: [] };
+            if (order) {
+                const purchase = order.role === 'BUYER';
+                const cur = orderEditValues(order);
+                const date = order.soldDate || formatDateIso();
+                const carriers = await getShippingRates();
+                const options = [['', '– Tarif wählen –']];
+                for (const c of RATE_CARRIERS) {
+                    for (const p of carriers[c]) {
+                        const pa = priceAt(p, date);
+                        if (pa) options.push([JSON.stringify({ carrier: c, product: p.product, cents: pa.cents, validFrom: pa.validFrom }), `${c} – ${p.product} – ${eur(pa.cents)}`]);
+                    }
+                }
+                const reasons = [...new Set((await dbGetAll('orders')).map((o) => cleanText(o.acquisition && o.acquisition.reason)).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'de'));
+                extra.money.push(
+                    { key: 'shippingProduct', label: `Versandtarif zum ${dateDe(date)} (setzt „Versandkosten“)`, type: 'select', options, value: '', wide: true },
+                    { key: 'shippingActual', label: 'Versandkosten (tatsächlich bezahlt)', value: purchase ? '' : cur.shippingActual, original: purchase ? '' : eurInput(computeOrderAmounts({ ...order, overrides: {} }).shippingActual) }
+                );
+                const acq = purchase ? orderEditValues({ ...order, role: 'SELLER' }) : cur;
+                extra.other.push(
+                    ...ACQUISITION_FIELDS.map((f) => ({ ...f, value: acq[f.key], ...(f.key === 'saleReason' ? { suggestions: reasons } : {}) })),
+                    {
+                        key: 'receiptPhoto',
+                        label: '📷 Versandnachweis: Foto von Paket/Brief (Absender wird ausgelesen)',
+                        type: 'image',
+                        value: order.receiptPhoto || null,
+                        onPick: async (photo, ui) => {
+                            ui.status('🔎 Absender wird ausgelesen …');
+                            const r = await readSenderFromPhoto(store.get(), photo.dataUrl);
+                            const note = r.warning ? ` ⚠️ ${r.warning}` : '';
+                            if (r.name || (r.address && r.address.length)) {
+                                if (r.name) ui.set('sellerRealName', r.name);
+                                if (r.address && r.address.length) ui.set('sellerAddress', [r.name, ...r.address].filter(Boolean).join('\n'));
+                                ui.status(`✅ Absender übernommen (${r.engine}) – bitte prüfen.${note}`);
+                            } else {
+                                ui.status(r.error || `Kein Absender sicher erkannt (${r.engine}) – bitte abtippen.${note}`);
+                            }
+                        }
+                    },
+                    { key: 'itemImage', label: '🖼️ Eigenes Artikelbild für den Beleg (nur nötig, wenn kein Anzeigenbild vorhanden ist)', type: 'image', value: order.itemImage || null }
+                );
+            }
+            if (config.adapter.replaceAdImages && /^\d+$/.test(String(merged.meta.adId || ''))) {
+                extra.article.push({ key: 'adImagesReplace', label: '🖼️ Anzeigenbilder ersetzen (z. B. wenn die gesicherten Bilder schwarz sind)', type: 'images', value: [], hint: extraction.adImageNote || 'Leer lassen = gesicherte bzw. abrufbare Anzeigenbilder verwenden.' });
+            }
+            if (Array.isArray(extraction.messages) && extraction.messages.length) {
+                extra.chat.push(
+                    { key: 'messageCutoff', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle)', type: 'date', value: dateDe((record && record.messageCutoff) || '') },
+                    {
+                        key: 'hiddenMessages',
+                        label: 'Nachrichten im Export (Haken entfernen = ausblenden)',
+                        type: 'messages',
+                        value: (record && record.hiddenMessages) || [],
+                        messages: extraction.messages.map((m) => ({ key: messageKey(m), date: m.timestamp || m.date || '', day: messageDay(m), own: m.isOwn, text: cleanText(m.text || m.title || (m.images && m.images.length ? `[${m.images.length} Bild(er)]` : '')).slice(0, 140) }))
+                    }
+                );
+            }
+            const orderKeys = new Set(Object.values(extra).flat().map((f) => f.key));
+            const sections = FIELD_GROUPS.map(([group, title]) => ({
+                title,
+                fields: [
+                    ...localFieldDefs.filter((f) => (f.group || 'other') === group).map((f) => ({
+                        ...f,
+                        ...(f.type === 'category' ? { categories } : {}),
+                        // Zahlungsarten aus den Einstellungen (Rückmeldung 18.12.2026)
+                        ...(f.key === 'paymentMethod' && Array.isArray(settings.paymentMethods) && settings.paymentMethods.length ? { options: [['n/a', 'n/a'], ...settings.paymentMethods.map((p) => [p.name, p.name])] } : {}),
+                        value: money(f.key, current[f.key]),
+                        original: f.type === 'readonly' ? undefined : money(f.key, extractedVals[f.key]),
+                        missing: f.type !== 'readonly' && isNa(current[f.key])
+                    })),
+                    ...extra[group]
+                ]
+            })).filter((s) => s.fields.length);
+            const ctx = {
+                settings,
+                roleAuto: isKnown(extraction.meta.role) && (merged.overrides || {}).role === undefined,
+                locationFromOwn: extraction.meta.locationSource === 'own' && (merged.overrides || {}).location === undefined
+            };
+            const buttons = [{ label: 'Abbrechen', value: null }, { label: 'Konversation zurücksetzen …', value: 'reset' }];
+            buttons.push({ label: 'Speichern', value: 'save', primary: mode === 'save' });
+            if (mode === 'export') buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: true });
+            if (mode === 'invoice') buttons.push({ label: 'Speichern & Beleg erstellen', value: 'invoice', primary: true });
+            const status = cleanText(merged.meta.adStatus || '');
+            const answer = await openForm({
+                title: `📝 Felder prüfen – ${config.platformLabel}`,
+                hint: 'Orange = manuell geändert (gilt auch für künftige Exporte), rot = fehlt (n/a), grau = automatisch bzw. nicht nötig – Klick schaltet frei.',
+                stickyTitle: `${status && !isNa(status) ? `${status} - ` : ''}${merged.meta.adTitle || ''}`,
+                footerNote: `v${config.scriptVersion} · Bibliotheken v${VERSION}`,
+                sections,
+                buttons,
+                rules: (values) => {
+                    const list = config.fieldRules ? config.fieldRules(values, ctx) : [];
+                    // eigene Angaben (Käufer- bzw. Verkäuferseite) kommen aus den Einstellungen und werden nicht doppelt abgefragt
+                    const own = values.role === 'SELLER' ? 'SELLER' : 'BUYER';
+                    const hidden = new Set([...(list.hidden || []), ...localFieldDefs.filter((f) => f.side === own).map((f) => f.key)]);
+                    const result = [...list];
+                    result.reasons = list.reasons || {};
+                    result.hidden = hidden;
+                    return result;
+                },
+                compute: (values, source, isAuto) => {
+                    const out = config.formCompute ? config.formCompute(values, source, { ...store.get(), ...values }, isAuto) || {} : {};
+                    if (Object.prototype.hasOwnProperty.call(values, 'messageCutoff')) out['hiddenMessages:cutoff'] = toIsoDate(normalizeDateInput(values.messageCutoff) || '') || '';
+                    return out;
+                },
+                validate: (button, values) => {
+                    if (button === null || button === 'reset' || !order) return;
+                    applyOrderEdits(order, Object.fromEntries([...orderKeys].filter((k) => k in values).map((k) => [k, values[k]])));
+                }
+            });
+            if (!answer) return null;
+
+            let overrides = {};
+            let keepMessages = true;
+            if (answer.button === 'reset') {
+                const kept = await chooseKeptOverrides(record);
+                if (!kept) return null;
+                overrides = kept.overrides;
+                keepMessages = kept.keepMessages;
+            } else {
                 for (const f of localFieldDefs) {
+                    if (f.type === 'readonly') continue;
                     const v = answer.values[f.key];
-                    const orig = config.platform === 'kleinanzeigen' && MONEY_FIELDS.has(f.key)
-                        ? moneyFieldValue(extractedVals[f.key]) : String(extractedVals[f.key] ?? '');
+                    const orig = String(money(f.key, extractedVals[f.key]) ?? '');
                     if (v !== undefined && v !== orig) overrides[f.key] = v;
                 }
             }
-            const nextRecord = { ...(record || {}), key: extraction.key, platform: config.platform, overrides, updatedAt: new Date().toISOString() };
+            const nextRecord = {
+                ...(record || {}),
+                key: extraction.key,
+                platform: config.platform,
+                overrides,
+                hiddenMessages: answer.button === 'reset' ? (keepMessages ? (record && record.hiddenMessages) || [] : []) : answer.values.hiddenMessages || (record && record.hiddenMessages) || [],
+                messageCutoff: answer.button === 'reset' ? (keepMessages ? (record && record.messageCutoff) || '' : '') : answer.values.messageCutoff !== undefined ? toIsoDate(normalizeDateInput(answer.values.messageCutoff) || '') || '' : (record && record.messageCutoff) || '',
+                updatedAt: new Date().toISOString()
+            };
             await dbPut('records', nextRecord);
-            toast(answer.button === 'reset' ? '↩️ Manuelle Änderungen dieser Konversation verworfen.' : '💾 Einstellungen & Felder gespeichert.', { type: 'success', timeoutMs: 4000 });
-            return { action: answer.button, record: nextRecord };
+            let orderError = '';
+            if (answer.button !== 'reset') {
+                const metaNext = mergeRecord(extraction, nextRecord).meta;
+                if (answer.values.adImagesReplace && answer.values.adImagesReplace.length) await config.adapter.replaceAdImages(String(metaNext.adId), answer.values.adImagesReplace);
+                if (order || (mode === 'invoice' && orderCapable)) {
+                    const orderValues = Object.fromEntries([...orderKeys].filter((k) => k in answer.values && k !== 'adImagesReplace' && k !== 'hiddenMessages' && k !== 'messageCutoff').map((k) => [k, answer.values[k]]));
+                    try {
+                        await saveConversationOrder(metaNext, nextRecord, orderValues);
+                    } catch (err) {
+                        orderError = err.message || String(err);
+                        if (mode === 'invoice' || Object.values(orderValues).some((v) => v && (typeof v !== 'string' || v.trim()))) toast(`⚠️ Beleg-Angaben nicht gespeichert: ${orderError}`, { type: 'warn', sticky: true });
+                    }
+                }
+            }
+            toast(answer.button === 'reset' ? '↩️ Konversation zurückgesetzt.' : '💾 Felder gespeichert.', { type: 'success', timeoutMs: 3000 });
+            return { action: answer.button, record: nextRecord, orderError };
         }
 
         async function translateMessages(messages, settings, warnings) {
@@ -3063,6 +3564,9 @@
 
                 const merged = mergeRecord(extraction, record);
                 await translateMessages(extraction.messages, store.get(), warnings);
+                // einzelne Nachrichten ausgeblendet bzw. nur bis zu einem Stichtag (Prüfen-Dialog, Rückmeldung 18.12.2026)
+                const shown = filterMessages(extraction.messages, extraction.chatImages, { hidden: (record && record.hiddenMessages) || [], cutoff: (record && record.messageCutoff) || '' });
+                if (shown.messages.length !== extraction.messages.length) warnings.push(`${extraction.messages.length - shown.messages.length} Nachricht(en) ausgeblendet (📝 Prüfen → 3. Chat)`);
 
                 toast('📄 Erzeuge PDF …', { sticky: true, id: `${UI_PREFIX}-progress` });
                 const model = {
@@ -3073,8 +3577,8 @@
                     meta: merged.meta,
                     attributes: merged.attributes,
                     description: merged.description,
-                    messages: extraction.messages,
-                    chatImages: extraction.chatImages || [],
+                    messages: shown.messages,
+                    chatImages: shown.chatImages,
                     adImages: extraction.adImages || [],
                     securityNotice: extraction.securityNotice,
                     partnerAvatar: extraction.partnerAvatar,
@@ -3119,7 +3623,7 @@
                 if (!txIso && !articleOnly) warnings.push('Transaktionsdatum unbekannt – Dateiname nutzt das heutige Datum');
                 const missing = missingFieldLabels(merged.meta);
                 if (missing.length) warnings.push(`Fehlende Felder (n/a): ${missing.join(', ')}`);
-                toast(`✅ PDF erstellt: ${filename}`, {
+                toast(`✅ ${articleOnly ? 'Artikeldetails exportiert' : 'Chat exportiert'}: ${filename}`, {
                     type: 'success',
                     sticky: true,
                     actions: [
@@ -3129,8 +3633,8 @@
                     ]
                 });
                 if (warnings.length) {
-                    const hintActions = (extraction.hints || []).map((h) => (h.settings ? { label: h.label, onClick: () => openSettings() } : { label: h.label, href: h.href }));
-                    toast('⚠️ Hinweise zum Export (Werte im ⚙️-Popup korrigierbar):', {
+                    const hintActions = (extraction.hints || []).map((h) => (h.settings ? { label: h.label, onClick: () => openGlobalSettings() } : { label: h.label, href: h.href }));
+                    toast('⚠️ Hinweise zum Export (Werte im Dialog „📝 Prüfen“ korrigierbar):', {
                         type: 'warn',
                         sticky: true,
                         list: warnings,
@@ -3529,6 +4033,15 @@
             return order;
         }
 
+        /** Weitere Bestellungen mit derselben Sendungsnummer (ein Paket) – sie kommen mit auf denselben Beleg (Rückmeldung 18.12.2026). */
+        async function bundledOrders(order) {
+            const tracking = cleanText(effectivePurchaseOrder(order).trackingId || '');
+            if (!tracking) return [];
+            const platformOf = (o) => o.platform || config.platform;
+            return (await dbGetAll('orders')).filter((o) => o.orderId !== order.orderId && platformOf(o) === platformOf(order) && o.role === order.role
+                && !o.cancelled && cleanText(effectivePurchaseOrder(o).trackingId || '') === tracking);
+        }
+
         /** Rechnung mit einem Klick: Bestellung laden, Versandkosten sicherstellen, PDF ausliefern, Stand speichern. */
         async function createInvoice(orderId) {
             try {
@@ -3536,67 +4049,108 @@
                 if (!order) return;
                 if (order.role !== 'BUYER') order = await confirmDelivery(order);
                 if (!order) return;
-                if (order.role !== 'BUYER') order = await ensureShippingActual(order);
+                if (order.role !== 'BUYER') order = await ensureShippingActual(order, { interactive: !(config.adapter.orderFromMeta && order.platform === config.platform) });
                 if (!order) return;
-                const model = buildOrderDocumentModel(order, docCtx());
+                // gleiche Sendungsnummer = ein Paket: Versandkosten nur einmal (bei der ersten Bestellung)
+                const others = [];
+                for (const other of await bundledOrders(order)) {
+                    let o = other;
+                    if (o.role !== 'BUYER' && !(o.shippingActual && o.shippingActual.source === 'manual')) {
+                        o = { ...o, shippingActual: { cents: 0, carrier: '', product: `im Paket von ${order.orderId}`, source: 'auto' } };
+                        await dbPut('orders', o);
+                    }
+                    others.push(o);
+                }
+                const all = [order, ...others];
+                const models = all.map((o) => buildOrderDocumentModel(o, docCtx()));
+                const model = models[0];
+                if (others.length) {
+                    model.items = models.flatMap((m) => m.items);
+                    model.amounts = Object.fromEntries(Object.keys(model.amounts).map((k) => [k, models.reduce((s, m) => (typeof m.amounts[k] === 'number' ? s + m.amounts[k] : s), 0)]));
+                    model.order = { ...model.order, orderId: all.map((o) => o.orderId).join(', '), orderCount: all.length };
+                }
                 const images = await Promise.all(model.items.map((i) => (i.imageUrl ? fetchImage(i.imageUrl, 'artikel.jpg') : null)));
-                // kein Bild abrufbar: selbst hochgeladenes Artikelbild, sonst Platzhaltersymbol
-                model.items.forEach((it, n) => {
-                    it.imageDataUrl = images[n] ? images[n].dataUrl : n === 0 && order.itemImage && order.itemImage.dataUrl ? order.itemImage.dataUrl : '';
+                // kein Bild abrufbar: selbst hochgeladenes Artikelbild, gesichertes Anzeigenbild, sonst Platzhaltersymbol
+                for (const [n, it] of model.items.entries()) {
+                    const owner = all.find((o) => (o.items || []).some((i) => i.itemId === it.itemId)) || order;
+                    const backup = !images[n] && config.adapter.itemImage ? await config.adapter.itemImage(it.itemId) : '';
+                    it.imageDataUrl = images[n] ? images[n].dataUrl : owner.itemImage && owner.itemImage.dataUrl ? owner.itemImage.dataUrl : backup || '';
                     it.placeholder = !it.imageDataUrl;
-                });
+                }
                 let bytes = await renderPdfBytes(Theme.buildInvoiceDocument(model));
                 if (model.receiptPhoto && order.receiptPhoto) {
-                    bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: order.receiptPhoto.filename || 'empfangsnachweis.jpg', mimeType: order.receiptPhoto.mimeType, description: 'Foto der Sendung (Empfangsnachweis)' }]);
+                    bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: order.receiptPhoto.filename || 'versandnachweis.jpg', mimeType: order.receiptPhoto.mimeType, description: 'Versandnachweis – Foto der Sendung' }]);
                 }
                 const effective = effectivePurchaseOrder(order);
                 const title = sanitizeFilename((effective.items && effective.items[0] && effective.items[0].title) || '', 160);
                 // Rechnungsdatum = Zahldatum (wie im Dokument)
                 const documentLabel = model.documentLabel;
-                const filename = `${effective.paidDate || effective.soldDate || formatDateIso()} ${sanitizeFilename(brand)} ${documentLabel} ${order.orderId} ${title}.pdf`;
+                const filename = `${effective.paidDate || effective.soldDate || formatDateIso()} ${sanitizeFilename(brand)} ${documentLabel} ${order.orderId} ${title}${others.length ? ` + ${others.length} weitere` : ''}.pdf`;
                 const settings = store.get();
-                const folder = invoiceFolderHint(effective, brand);
                 const url = deliverPdf(bytes, filename, settings.deliveryMode, {
                     saveAs: Boolean(settings.invoiceSaveAs),
                     onFallback: (reason) => toast(`⚠️ „Speichern unter“ nicht möglich (${reason}) – normal heruntergeladen. Tampermonkey: @grant GM_download, Download-Modus „Browser-API“, .pdf in der Whitelist.`, { type: 'warn', sticky: true })
                 });
-                await dbPut('orders', { ...order, invoiceCreatedAt: new Date().toISOString(), invoiceAmounts: model.amounts });
-                toast(`🧾 ${documentLabel} erstellt: ${filename}`, {
+                const createdAt = new Date().toISOString();
+                for (const [n, o] of all.entries()) await dbPut('orders', { ...o, invoiceCreatedAt: createdAt, invoiceAmounts: models[n].amounts, ...(others.length ? { invoiceBundle: all.map((x) => x.orderId) } : {}) });
+                // nur Dateiname und Links (Rückmeldung 18.12.2026); Ablagevorschlag als Tooltip
+                const done = toast(`🧾 ${documentLabel} erstellt: ${filename}`, {
                     type: 'success',
                     sticky: true,
-                    list: [
-                        ...(model.purchase ? [`Gesamtbetrag: ${eur(model.amounts.total)}`] : [`Gesamtbetrag (Erlös): ${eur(model.amounts.total)}`, `Versandkosten: ${eur(model.amounts.shippingActual)}${model.shippingActualLabel ? ` (${model.shippingActualLabel})` : ''}`]),
-                        `Ablage: ${folder}`
-                    ],
                     actions: [
                         { label: '📂 Im Tab öffnen', href: url },
-                        { label: '✏️ Werte ändern & neu erstellen', onClick: async () => { if (await openOrderEditor(order, '', { settings: store.get() })) await createInvoice(order.orderId); } }
+                        { label: '✏️ Werte ändern & neu erstellen', onClick: async () => { if (config.adapter.orderFromMeta) await createConversationInvoice(); else if (await openOrderEditor(order, '', { settings: store.get() })) await createInvoice(order.orderId); } }
                     ]
                 });
+                done.element.title = `Ablagevorschlag: ${invoiceFolderHint(effective, brand)} – klicken zum Schließen`;
             } catch (err) {
                 console.error(`[${config.scriptName}]`, err);
                 toast(`❌ Rechnung fehlgeschlagen: ${err.message || err}`, { type: 'error', sticky: true });
             }
         }
 
-        /** Beleg zur geöffneten Konversation (Kleinanzeigen): Daten des letzten Exports (inkl. manueller Werte) -> Bestellung -> Rechnungslayout. */
+        /** Andere Konversationen mit derselben Sendungsnummer (ein Paket) als Bestellung speichern, damit sie auf denselben Beleg kommen. */
+        async function prepareBundledConversations(meta, key) {
+            const tracking = cleanText(isNa(meta.trackingId) ? '' : meta.trackingId || '');
+            if (!tracking) return 0;
+            let count = 0;
+            for (const r of await dbGetAll('records')) {
+                if (r.key === key || r.platform !== config.platform || !r.extracted) continue;
+                const m = mergeRecord({ meta: r.extracted, attributes: r.extractedAttributes || [], description: r.extractedDescription || '' }, r).meta;
+                if (m.role !== meta.role || cleanText(m.trackingId || '') !== tracking || !/^\d+$/.test(String(m.adId || '')) || m.adId === meta.adId) continue;
+                try {
+                    await saveOrder(await config.adapter.orderFromMeta(m, r, store.get()));
+                    count += 1;
+                } catch (err) {
+                    console.warn('[MPE] Gebündelte Konversation nicht übernommen:', r.key, err);
+                }
+            }
+            return count;
+        }
+
+        /**
+         * Beleg zur geöffneten Konversation (Kleinanzeigen): vorher der Prüfen-Dialog mit allen Feldern und Beleg-Angaben
+         * (Rückmeldung 18.12.2026), dann Bestellung -> Rechnungslayout; gleiche Sendungsnummer = ein Beleg mit mehreren Artikeln.
+         */
         async function createConversationInvoice() {
             const key = config.adapter.getRecordKey ? config.adapter.getRecordKey() : null;
             let record = key ? await dbGet('records', key) : null;
             if (!record || !record.extracted) {
-                toast('ℹ️ Für den Beleg werden zuerst die Chatdaten erkannt (PDF-Export) …', { timeoutMs: 5000 });
+                toast('ℹ️ Für den Beleg werden zuerst die Chatdaten erkannt (Chat-Export) …', { timeoutMs: 5000 });
                 await run();
                 record = key ? await dbGet('records', key) : null;
                 if (!record || !record.extracted) return;
             }
-            const merged = mergeRecord({ meta: record.extracted, attributes: record.extractedAttributes || [], description: record.extractedDescription || '' }, record);
-            const fresh = await config.adapter.orderFromMeta(merged.meta, record, store.get());
-            if (!fresh) return;
-            const { order } = await saveOrder(fresh);
-            // wie bei eBay: vor dem Beleg Beträge, Versandkosten und (bei Verkauf) Erwerb/Verkaufsgrund prüfen (Rückmeldung 16.12.2026)
-            const checked = await openOrderEditor(order, 'Vor dem Beleg prüfen: Beträge, Versandkosten und Erwerb.', { settings: store.get() });
-            if (!checked) return;
-            await createInvoice(order.orderId);
+            const extraction = { key, meta: record.extracted, attributes: record.extractedAttributes || [], description: record.extractedDescription || '' };
+            const edited = await openEditor({ extraction, record, mode: 'invoice' });
+            if (!edited || edited.action !== 'invoice') return;
+            if (edited.orderError) {
+                toast(`❌ Beleg nicht möglich: ${edited.orderError}`, { type: 'error', sticky: true });
+                return;
+            }
+            const meta = mergeRecord(extraction, edited.record).meta;
+            await prepareBundledConversations(meta, key);
+            await createInvoice(String(meta.adId));
         }
 
         async function editOrder(orderId) {
@@ -3851,7 +4405,7 @@
                     mk('💾 Artikel speichern', 'Angebotsdaten und ausgewählte Originalbilder lokal sichern', '', () => saveCurrentArticle()),
                     mk('🧩', 'Nicht zugeordnete Felder anzeigen', icon, () => openUnmappedFields()),
                     backupButton(),
-                    mk('⚙️', 'Einstellungen', icon, () => openSettings())
+                    mk('⚙️', 'Einstellungen', icon, () => openGlobalSettings())
                 );
                 return bar;
             }
@@ -3867,7 +4421,7 @@
                     ] : []),
                     mk('🧩', 'Nicht zugeordnete Felder anzeigen', icon, () => openUnmappedFields()),
                     backupButton(),
-                    mk('⚙️', 'Einstellungen', icon, () => openSettings())
+                    mk('⚙️', 'Einstellungen', icon, () => openGlobalSettings())
                 );
                 const steps = document.createElement('span');
                 steps.className = `${UI_PREFIX}-steps`;
@@ -3940,16 +4494,15 @@
                     ...(mode === 'sales' ? [mk('🚚', 'Versandkosten-Tabelle (gültig ab …)', icon, () => openShippingRatesEditor())] : []),
                     mk('🧩', 'Nicht zugeordnete Felder anzeigen', icon, () => openUnmappedFields()),
                     backupButton(),
-                    mk('⚙️', 'Einstellungen', icon, () => openSettings())
+                    mk('⚙️', 'Einstellungen', icon, () => openGlobalSettings())
                 );
                 return bar;
             }
-            const settingsBtn = mk('⚙️', 'Einstellungen & gespeicherte Felder dieser Konversation', icon, () => openSettings());
-            // ⚙️ direkt neben „Prüfen“ (Rückmeldung 29.11.2026)
+            const reviewBtn = mk('📝 Prüfen', 'Alle Felder dieser Konversation prüfen/ändern (gruppiert), auch Beleg-Angaben', ghost, () => run({ review: true }));
+            // ⚙️ entfällt in der Leiste: Einstellungen über das Zahnrad in der Kopfzeile bzw. das Tampermonkey-Menü (Rückmeldung 18.12.2026)
             bar.append(
                 mk('📄 PDF-Export', 'PDF mit Nachrichtenverlauf, Anzeige & Bildern erstellen', '', () => run()),
-                mk('📝 Prüfen', 'Felder vor dem Export prüfen/ändern', ghost, () => run({ review: true })),
-                settingsBtn
+                reviewBtn
             );
             if (caps.articleFromChat) {
                 bar.append(mk('📄 Artikeldetails', 'Artikeldaten ohne Nachrichtenverlauf als PDF exportieren', ghost, () => run({ articleOnly: true })));
@@ -3976,10 +4529,10 @@
                 badge.title = saved
                     ? `Lokal gespeichert${rec.lastExportAt ? `, zuletzt exportiert ${new Date(rec.lastExportAt).toLocaleString('de-DE')}` : ''}${rec.overrides && Object.keys(rec.overrides).length ? `, ${Object.keys(rec.overrides).length} manuelle Änderung(en)` : ''}`
                     : 'Für diese Konversation noch nichts in der lokalen Datenbank';
-                // Fehlende Angaben (letzter Export + manuelle Werte) -> ⚙️ orange
+                // Fehlende Angaben (letzter Export + manuelle Werte) -> „📝 Prüfen“ orange
                 const missing = rec && rec.extracted ? missingFieldLabels({ ...rec.extracted, ...(rec.overrides || {}) }) : [];
-                settingsBtn.classList.toggle(`${UI_PREFIX}-btn--attention`, missing.length > 0);
-                settingsBtn.title = missing.length ? `Es fehlen Angaben: ${missing.join(', ')} – hier ergänzen` : 'Einstellungen & gespeicherte Felder';
+                reviewBtn.classList.toggle(`${UI_PREFIX}-btn--attention`, missing.length > 0);
+                reviewBtn.title = missing.length ? `Es fehlen Angaben: ${missing.join(', ')} – hier ergänzen` : 'Alle Felder dieser Konversation prüfen/ändern (gruppiert), auch Beleg-Angaben';
                 if (convInvoiceBtn) {
                     const meta = rec && rec.extracted ? { ...rec.extracted, ...(rec.overrides || {}) } : {};
                     const order = /^\d+$/.test(String(meta.adId || '')) ? await dbGet('orders', String(meta.adId)) : null;
@@ -4001,12 +4554,33 @@
             return bar;
         }
 
+        /** Zahnrad neben einem Element der Kopfzeile (z. B. Glocke) – öffnet die Einstellungsseite; idempotent, bei jedem Seitenumbau aufrufbar. */
+        function mountSettingsEntry(anchor) {
+            if (!anchor || document.getElementById(`${UI_PREFIX}-gear`)) return;
+            const gear = document.createElement('button');
+            gear.type = 'button';
+            gear.id = `${UI_PREFIX}-gear`;
+            gear.dataset.mpe = 'gear';
+            gear.textContent = '⚙️';
+            gear.title = `Einstellungen – ${config.scriptName}`;
+            gear.setAttribute('aria-label', gear.title);
+            gear.style.cssText = 'background:none;border:0;cursor:pointer;font-size:18px;line-height:1;padding:0 6px;margin-left:8px;min-height:0;min-width:0;vertical-align:middle';
+            gear.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); void openGlobalSettings(); });
+            anchor.after(gear);
+        }
+        if (typeof GM_registerMenuCommand === 'function') {
+            try { GM_registerMenuCommand(`⚙️ Einstellungen – ${config.scriptName}`, () => { void openGlobalSettings(); }); } catch (err) { console.warn('[MPE] Tampermonkey-Menü:', err); }
+        }
+
         setTimeout(() => { void autoBackupOnUpdate(); }, 4000);
 
         const api = {
             settings: store,
             run,
             openSettings,
+            openGlobalSettings,
+            mountSettingsEntry,
+            createConversationInvoice,
             saveArticle: saveCurrentArticle,
             openUnmappedFields,
             openBackupDialog,
@@ -4085,6 +4659,11 @@ ${signature}`;
         moneyFieldValue,
         normalizeListedShipping,
         kleinanzeigenFieldRules,
+        paymentFeeEnabled,
+        DEFAULT_KA_PAYMENT_METHODS,
+        filterMessages,
+        messageKey,
+        dateAutoDot,
         paypalFee,
         kleinanzeigenPriceCompute,
         hashText,
