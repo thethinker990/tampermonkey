@@ -1,19 +1,19 @@
 /**
  * MarketplaceExportCore – gemeinsame Ablauf-Bibliothek für alle Marktplatz-PDF-Exporter.
- * Version: 4.9.0
+ * Version: 4.9.1
  *
  * Verantwortung: Export-Pipeline, IndexedDB (Overrides je Konversation), Einstellungs-/Feld-Popup,
  * Toasts, HTTP/Bilder, Übersetzung (DeepL -> lokales LLM), Ollama-Client, PDF-Auslieferung.
  * Darstellung macht PdfSharedTheme (pdf-style-*.js), Seiten-Auslesen der jeweilige Adapter.
  *
  * Einbindung (Reihenfolge: pdfmake, vfs_fonts, pdf-lib, [xlsx], pdf-style-core, -article, -chat, [-invoice], Core):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.9.0
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.9.1
  * Benötigte Grants im Userscript: GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_listValues
  */
 (function (global) {
     'use strict';
 
-    const VERSION = '4.9.0';
+    const VERSION = '4.9.1';
     const DB_NAME = 'MarketplacePdfExport';
     const DB_VERSION = 3;
     const UI_PREFIX = 'mpe';
@@ -774,15 +774,51 @@
 
     /** Kennung einer Nachricht (stabil über Exporte, solange Zeitstempel und Inhalt gleich sind) – zum Ausblenden einzelner Nachrichten. */
     const messageKey = (m) => hashText([m.timestamp || m.date || '', m.kind || 'text', m.isOwn ? 1 : 0, m.text || m.title || '', (m.images || []).length].join('|'));
-    const messageDay = (m) => {
-        const hit = /(\d{1,2}\.\d{1,2}\.\d{2,4})/.exec(`${m.timestamp || ''} ${m.date || ''}`);
-        return hit ? toIsoDate(normalizeDateInput(hit[1]) || '') : '';
+    /** Zeitpunkt einer Nachricht: „JJJJ-MM-TTTHH:MM“, ohne Uhrzeit „JJJJ-MM-TT“, unbekannt ''. */
+    const messageMoment = (m) => {
+        const hit = /(\d{1,2}\.\d{1,2}\.\d{2,4})(?:,?\s*(\d{1,2}):(\d{2}))?/.exec(`${m.timestamp || ''} ${m.date || ''}`);
+        const day = hit ? toIsoDate(normalizeDateInput(hit[1]) || '') : '';
+        return day && hit[2] ? `${day}T${hit[2].padStart(2, '0')}:${hit[3]}` : day || '';
     };
+    /** Liegt der Zeitpunkt nach dem Stichtag? Stichtag „JJJJ-MM-TT“ = ganzer Tag, „JJJJ-MM-TTTHH:MM“ = bis einschließlich dieser Minute. */
+    function afterCutoff(moment, cutoff) {
+        if (!cutoff || !moment) return false;
+        if (cutoff.length === 10 || moment.length === 10) return moment.slice(0, 10) > cutoff.slice(0, 10);
+        return moment > cutoff;
+    }
+    /** Stichtag als Exportzeitpunkt („Erstellt am …“); ohne Uhrzeit 23:59 des Tages. */
+    function cutoffDate(cutoff) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(String(cutoff || ''));
+        return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), m[4] ? Number(m[4]) : 23, m[5] ? Number(m[5]) : 59, 0) : null;
+    }
+    /** Uhrzeit-Eingabe „930“/„9:30“/„09.30“ -> „09:30“; '' bei leer, null bei ungültig. */
+    function normalizeTimeInput(raw) {
+        const s = String(raw ?? '').trim();
+        if (!s) return '';
+        const m = /^(\d{1,2})[:.]?(\d{2})$/.exec(s);
+        if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return null;
+        return `${m[1].padStart(2, '0')}:${m[2]}`;
+    }
+    /** Stichtag aus den Feldern „messageCutoff“ (Datum) und „messageCutoffTime“ (Uhrzeit): „JJJJ-MM-TT[THH:MM]“, '' = keiner, null = ungültig. */
+    function cutoffFrom(values) {
+        const day = normalizeDateInput(values.messageCutoff);
+        const time = normalizeTimeInput(values.messageCutoffTime);
+        if (day === null || time === null || (time && !day)) return null;
+        return day ? `${toIsoDate(day)}${time ? `T${time}` : ''}` : '';
+    }
+    /** Kurzliste der Nachrichten für den Prüfen-Dialog (wird mit dem Export gespeichert, damit „📝 Prüfen“ ohne neues Einlesen öffnet). */
+    const messageIndexOf = (messages) => (messages || []).map((m) => ({
+        key: messageKey(m),
+        date: m.timestamp || m.date || '',
+        at: messageMoment(m),
+        own: Boolean(m.isOwn),
+        text: cleanText(m.text || m.title || (m.images && m.images.length ? `[${m.images.length} Bild(er)]` : '')).slice(0, 140)
+    }));
 
-    /** Nachrichten ohne ausgeblendete und ohne die nach dem Stichtag (ISO, inklusive); Chatbilder nur der verbleibenden Nachrichten. */
+    /** Nachrichten ohne ausgeblendete und ohne die nach dem Stichtag; Chatbilder nur der verbleibenden Nachrichten. */
     function filterMessages(messages, chatImages, { hidden = [], cutoff = '' } = {}) {
         const skip = new Set(hidden);
-        const kept = (messages || []).filter((m) => !skip.has(messageKey(m)) && !(cutoff && messageDay(m) && messageDay(m) > cutoff));
+        const kept = (messages || []).filter((m) => !skip.has(messageKey(m)) && !afterCutoff(messageMoment(m), cutoff));
         if (kept.length === (messages || []).length) return { messages: messages || [], chatImages: chatImages || [] };
         const used = new Set(kept.flatMap((m) => m.images || []));
         return { messages: kept, chatImages: (chatImages || []).filter((img) => used.has(img)) };
@@ -1522,7 +1558,7 @@
                             const text = document.createElement('span');
                             text.textContent = `${m.date ? `${m.date} · ` : ''}${m.own ? 'Ich' : 'Partner'}: ${m.text}`;
                             lab.append(cb, text);
-                            lab.dataset.day = m.day || '';
+                            lab.dataset.at = m.at || '';
                             listBox.appendChild(lab);
                             return { m, cb, lab };
                         });
@@ -1530,7 +1566,7 @@
                         grid.appendChild(box);
                         inputs.set(f.key, () => boxes.filter((b) => !b.cb.checked).map((b) => b.m.key));
                         // Stichtag (falls vorhanden) graut spätere Nachrichten aus
-                        setters.set(`${f.key}:cutoff`, (iso) => boxes.forEach((b) => b.lab.classList.toggle(`${UI_PREFIX}-cut`, Boolean(iso && b.m.day && b.m.day > iso))));
+                        setters.set(`${f.key}:cutoff`, (cutoff) => boxes.forEach((b) => b.lab.classList.toggle(`${UI_PREFIX}-cut`, afterCutoff(b.m.at, cutoff))));
                         wraps.set(f.key, box);
                         continue;
                     }
@@ -2247,11 +2283,26 @@
         });
     }
 
-    async function attachFiles(pdfBytes, attachments) {
+    /**
+     * Dateinamen der PDF-Anhänge: „<PDF-Name>-<Kurzname>“ (z. B. „… 3537144831-Chat-1.jpg“), damit Anhänge verschiedener PDFs
+     * im selben Ordner nichts überschreiben; doppelte Namen innerhalb eines PDFs bekommen „-2“, „-3“ … (Rückmeldung 19.12.2026).
+     */
+    function attachmentNames(names, base = '') {
+        const seen = new Map();
+        return names.map((raw) => {
+            const name = base ? `${base}-${raw || 'Bild.jpg'}` : raw || 'Bild.jpg';
+            const n = (seen.get(name.toLowerCase()) || 0) + 1;
+            seen.set(name.toLowerCase(), n);
+            return n === 1 ? name : name.replace(/(\.[^.]+)?$/, (ext) => `-${n}${ext}`);
+        });
+    }
+
+    async function attachFiles(pdfBytes, attachments, base = '') {
         if (!global.PDFLib || !attachments.length) return pdfBytes;
         const doc = await global.PDFLib.PDFDocument.load(pdfBytes);
-        for (const a of attachments) {
-            await doc.attach(a.bytes, a.filename, { mimeType: a.mimeType || 'image/jpeg', description: a.description || 'Originalbild' });
+        const names = attachmentNames(attachments.map((a) => a.filename), base);
+        for (const [i, a] of attachments.entries()) {
+            await doc.attach(a.bytes, names[i], { mimeType: a.mimeType || 'image/jpeg', description: a.description || 'Originalbild' });
         }
         return doc.save();
     }
@@ -3337,7 +3388,7 @@
          * Prüfen-Dialog: alle Felder dieser Konversation in Gruppen (Artikel, Personen, Chat, Preis/Transaktion, Dokument, Sonstiges);
          * bei Kleinanzeigen zusätzlich Beleg-Angaben (Versandkosten, Erwerb, Fotos). mode: 'save' | 'export' | 'invoice'.
          */
-        async function openEditor({ extraction, record, mode }) {
+        async function openEditor({ extraction, record, mode, allowReload = false }) {
             if (!extraction) {
                 await openGlobalSettings();
                 return null;
@@ -3409,15 +3460,19 @@
             if (config.adapter.replaceAdImages && /^\d+$/.test(String(merged.meta.adId || ''))) {
                 extra.article.push({ key: 'adImagesReplace', label: '🖼️ Anzeigenbilder ersetzen (z. B. wenn die gesicherten Bilder schwarz sind)', type: 'images', value: [], hint: extraction.adImageNote || 'Leer lassen = gesicherte bzw. abrufbare Anzeigenbilder verwenden.' });
             }
-            if (Array.isArray(extraction.messages) && extraction.messages.length) {
+            // Nachrichtenliste: frisch eingelesen oder (schnelles „📝 Prüfen“) die mit dem letzten Export gespeicherte Kurzliste
+            const msgItems = Array.isArray(extraction.messages) ? messageIndexOf(extraction.messages) : extraction.messageIndex || [];
+            if (msgItems.length) {
+                const cut = String((record && record.messageCutoff) || '');
                 extra.chat.push(
-                    { key: 'messageCutoff', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle)', type: 'date', value: dateDe((record && record.messageCutoff) || '') },
+                    { key: 'messageCutoff', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle; gilt als Exportdatum)', type: 'date', value: dateDe(cut.slice(0, 10)) },
+                    { key: 'messageCutoffTime', label: 'Uhrzeit (HH:MM, leer = 23:59)', value: cut.slice(11, 16), placeholder: 'HH:MM' },
                     {
                         key: 'hiddenMessages',
                         label: 'Nachrichten im Export (Haken entfernen = ausblenden)',
                         type: 'messages',
                         value: (record && record.hiddenMessages) || [],
-                        messages: extraction.messages.map((m) => ({ key: messageKey(m), date: m.timestamp || m.date || '', day: messageDay(m), own: m.isOwn, text: cleanText(m.text || m.title || (m.images && m.images.length ? `[${m.images.length} Bild(er)]` : '')).slice(0, 140) }))
+                        messages: msgItems
                     }
                 );
             }
@@ -3443,6 +3498,8 @@
                 locationFromOwn: extraction.meta.locationSource === 'own' && (merged.overrides || {}).location === undefined
             };
             const buttons = [{ label: 'Abbrechen', value: null }, { label: 'Konversation zurücksetzen …', value: 'reset' }];
+            // schnelles „📝 Prüfen“ zeigt gespeicherte Werte; „↻ Neu einlesen“ speichert und liest die Seite neu ein (4.9.1)
+            if (allowReload) buttons.push({ label: '↻ Neu einlesen', value: 'reload' });
             buttons.push({ label: 'Speichern', value: 'save', primary: mode === 'save' });
             if (mode === 'export') buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: true });
             if (mode === 'invoice') buttons.push({ label: 'Speichern & Beleg erstellen', value: 'invoice', primary: true });
@@ -3466,11 +3523,13 @@
                 },
                 compute: (values, source, isAuto) => {
                     const out = config.formCompute ? config.formCompute(values, source, { ...store.get(), ...values }, isAuto) || {} : {};
-                    if (Object.prototype.hasOwnProperty.call(values, 'messageCutoff')) out['hiddenMessages:cutoff'] = toIsoDate(normalizeDateInput(values.messageCutoff) || '') || '';
+                    if (Object.prototype.hasOwnProperty.call(values, 'messageCutoff')) out['hiddenMessages:cutoff'] = cutoffFrom(values) || '';
                     return out;
                 },
                 validate: (button, values) => {
-                    if (button === null || button === 'reset' || !order) return;
+                    if (button === null || button === 'reset') return;
+                    if (cutoffFrom(values) === null) throw new Error('Stichtag ungültig: Datum TT.MM.JJJJ, Uhrzeit HH:MM (Uhrzeit nur mit Datum).');
+                    if (!order) return;
                     applyOrderEdits(order, Object.fromEntries([...orderKeys].filter((k) => k in values).map((k) => [k, values[k]])));
                 }
             });
@@ -3497,7 +3556,14 @@
                 platform: config.platform,
                 overrides,
                 hiddenMessages: answer.button === 'reset' ? (keepMessages ? (record && record.hiddenMessages) || [] : []) : answer.values.hiddenMessages || (record && record.hiddenMessages) || [],
-                messageCutoff: answer.button === 'reset' ? (keepMessages ? (record && record.messageCutoff) || '' : '') : answer.values.messageCutoff !== undefined ? toIsoDate(normalizeDateInput(answer.values.messageCutoff) || '') || '' : (record && record.messageCutoff) || '',
+                messageCutoff: answer.button === 'reset' ? (keepMessages ? (record && record.messageCutoff) || '' : '') : answer.values.messageCutoff !== undefined ? cutoffFrom(answer.values) || '' : (record && record.messageCutoff) || '',
+                // frisch eingelesen: Stand merken, damit „📝 Prüfen“ beim nächsten Mal sofort öffnet
+                ...(Array.isArray(extraction.messages) ? {
+                    extracted: extraction.meta,
+                    extractedAttributes: extraction.attributes || [],
+                    extractedDescription: extraction.description || '',
+                    messageIndex: msgItems
+                } : {}),
                 updatedAt: new Date().toISOString()
             };
             await dbPut('records', nextRecord);
@@ -3506,7 +3572,7 @@
                 const metaNext = mergeRecord(extraction, nextRecord).meta;
                 if (answer.values.adImagesReplace && answer.values.adImagesReplace.length) await config.adapter.replaceAdImages(String(metaNext.adId), answer.values.adImagesReplace);
                 if (order || (mode === 'invoice' && orderCapable)) {
-                    const orderValues = Object.fromEntries([...orderKeys].filter((k) => k in answer.values && k !== 'adImagesReplace' && k !== 'hiddenMessages' && k !== 'messageCutoff').map((k) => [k, answer.values[k]]));
+                    const orderValues = Object.fromEntries([...orderKeys].filter((k) => k in answer.values && !['adImagesReplace', 'hiddenMessages', 'messageCutoff', 'messageCutoffTime'].includes(k)).map((k) => [k, answer.values[k]]));
                     try {
                         await saveConversationOrder(metaNext, nextRecord, orderValues);
                     } catch (err) {
@@ -3533,12 +3599,34 @@
             });
         }
 
-        async function run({ review = false, articleOnly = false } = {}) {
+        /** Gespeicherter Stand einer Konversation/eines Artikels als „Extraktion“ (ohne neues Einlesen der Seite). */
+        const storedExtraction = (key, record) => ({
+            key,
+            meta: record.extracted,
+            attributes: record.extractedAttributes || [],
+            description: record.extractedDescription || '',
+            messageIndex: record.messageIndex || []
+        });
+
+        async function run({ review = false, articleOnly = false, reload = false } = {}) {
             if (busy) return;
             busy = true;
-            const progress = toast(`⏳ ${config.platformLabel}: lese Nachrichtenverlauf, Anzeige & Bilder …`, { sticky: true, id: `${UI_PREFIX}-progress` });
+            let progress = null;
             try {
                 const settings = store.get();
+                // 📝 Prüfen öffnet sofort die gespeicherten Werte; „↻ Neu einlesen“ bzw. fehlender Stand -> Seite einlesen (4.9.1)
+                let reviewed = false;
+                if (review && !reload && config.adapter.getRecordKey) {
+                    const key = config.adapter.getRecordKey();
+                    const stored = key && (!articleOnly || /:article:/.test(key)) ? await dbGet('records', key) : null;
+                    if (stored && stored.extracted) {
+                        const edited = await openEditor({ extraction: storedExtraction(key, stored), record: stored, mode: 'export', allowReload: true });
+                        if (!edited) return;
+                        if (edited.action === 'export') reviewed = true;
+                        else if (edited.action !== 'reload') return;
+                    }
+                }
+                progress = toast(`⏳ ${config.platformLabel}: lese Nachrichtenverlauf, Anzeige & Bilder …`, { sticky: true, id: `${UI_PREFIX}-progress` });
                 const collect = articleOnly ? config.adapter.collectArticle : config.adapter.collect;
                 if (typeof collect !== 'function') throw new Error('Artikeldetails-Export ist auf dieser Seite nicht verfügbar');
                 const extraction = await collect({ settings, core: api, toast });
@@ -3555,7 +3643,7 @@
                     if (labels.length) warnings.push(`Aus früherem Export übernommen (diesmal nicht ermittelbar): ${labels.join(', ')}`);
                 }
 
-                if (review || settings.reviewBeforeExport) {
+                if (!reviewed && (review || settings.reviewBeforeExport)) {
                     progress.close();
                     const edited = await openEditor({ extraction, record, mode: 'export' });
                     if (!edited || edited.action !== 'export') return;
@@ -3565,8 +3653,15 @@
                 const merged = mergeRecord(extraction, record);
                 await translateMessages(extraction.messages, store.get(), warnings);
                 // einzelne Nachrichten ausgeblendet bzw. nur bis zu einem Stichtag (Prüfen-Dialog, Rückmeldung 18.12.2026)
-                const shown = filterMessages(extraction.messages, extraction.chatImages, { hidden: (record && record.hiddenMessages) || [], cutoff: (record && record.messageCutoff) || '' });
+                const cutoff = (record && record.messageCutoff) || '';
+                const shown = filterMessages(extraction.messages, extraction.chatImages, { hidden: (record && record.hiddenMessages) || [], cutoff });
                 if (shown.messages.length !== extraction.messages.length) warnings.push(`${extraction.messages.length - shown.messages.length} Nachricht(en) ausgeblendet (📝 Prüfen → 3. Chat)`);
+                // Stichtag gilt als Exportzeitpunkt („Erstellt am …“, Rückmeldung 19.12.2026)
+                const exportedDate = (!articleOnly && cutoffDate(cutoff)) || new Date();
+                // kurze, fortlaufende Bildnamen „Chat-1.jpg“, „Anzeige-1.jpg“ (Bildunterschrift; Anhang mit PDF-Namen davor)
+                const renumber = (list, prefix) => list.forEach((img, i) => { img.filename = `${prefix}-${i + 1}${/png/i.test(img.mimeType || '') ? '.png' : '.jpg'}`; });
+                renumber(shown.chatImages, 'Chat');
+                renumber(extraction.adImages || [], 'Anzeige');
 
                 toast('📄 Erzeuge PDF …', { sticky: true, id: `${UI_PREFIX}-progress` });
                 const model = {
@@ -3582,11 +3677,17 @@
                     adImages: extraction.adImages || [],
                     securityNotice: extraction.securityNotice,
                     partnerAvatar: extraction.partnerAvatar,
-                    exportedAt: Theme.formatExportTimestamp(new Date()),
+                    exportedAt: Theme.formatExportTimestamp(exportedDate),
                     includeAdPage: extraction.includeAdPage !== false,
                     labels: config.labels
                 };
                 model.articleOnly = articleOnly;
+
+                const txIso = toIsoDate(merged.meta.transactionDate);
+                const datePart = articleOnly ? formatDateIso() : txIso || formatDateIso();
+                const titlePart = sanitizeFilename(merged.meta.adTitle || 'Unbekannt', 90);
+                const idPart = isNa(merged.meta.adId) ? '' : ` ${sanitizeFilename(merged.meta.adId, 24)}`;
+                const filename = `${datePart} ${sanitizeFilename(config.platformLabel.replace(/\.de$/i, ''))} ${articleOnly ? 'Artikeldetails' : 'Chat'} ${titlePart}${idPart}.pdf`;
 
                 await Theme.prepareFonts();
                 let bytes = await renderPdfBytes(Theme.buildExportDocument(model));
@@ -3595,14 +3696,9 @@
                         ...model.chatImages.map((i) => ({ bytes: i.bytes, filename: i.filename, mimeType: i.mimeType, description: 'Originalbild aus dem Chat' })),
                         ...model.adImages.map((i) => ({ bytes: i.bytes, filename: i.filename, mimeType: i.mimeType, description: 'Originalbild der Anzeige' }))
                     ].filter((a) => a.bytes);
-                    bytes = await attachFiles(bytes, attachments);
+                    bytes = await attachFiles(bytes, attachments, filename.replace(/\.pdf$/i, ''));
                 }
 
-                const txIso = toIsoDate(merged.meta.transactionDate);
-                const datePart = articleOnly ? formatDateIso() : txIso || formatDateIso();
-                const titlePart = sanitizeFilename(merged.meta.adTitle || 'Unbekannt', 90);
-                const idPart = isNa(merged.meta.adId) ? '' : ` ${sanitizeFilename(merged.meta.adId, 24)}`;
-                const filename = `${datePart} ${sanitizeFilename(config.platformLabel.replace(/\.de$/i, ''))} ${articleOnly ? 'Artikeldetails' : 'Chat'} ${titlePart}${idPart}.pdf`;
                 const url = deliverPdf(bytes, filename, settings.deliveryMode);
 
                 await dbPut('records', {
@@ -3615,11 +3711,13 @@
                     extractedDescription: extraction.description || '',
                     lastFilename: filename,
                     lastExportAt: new Date().toISOString(),
-                    messageCount: extraction.messages.length
+                    messageCount: extraction.messages.length,
+                    messageIndex: messageIndexOf(extraction.messages)
                 });
 
                 progress.close();
                 document.getElementById(`${UI_PREFIX}-progress`)?.remove();
+                if (cutoff && !articleOnly) warnings.push(`Nachrichten bis ${Theme.formatExportTimestamp(exportedDate).slice(0, 16)} – gilt als Exportdatum`);
                 if (!txIso && !articleOnly) warnings.push('Transaktionsdatum unbekannt – Dateiname nutzt das heutige Datum');
                 const missing = missingFieldLabels(merged.meta);
                 if (missing.length) warnings.push(`Fehlende Felder (n/a): ${missing.join(', ')}`);
@@ -3653,9 +3751,7 @@
         async function openSettings() {
             const key = config.adapter.getRecordKey ? config.adapter.getRecordKey() : null;
             const record = key ? await dbGet('records', key) : null;
-            const extraction = record && record.extracted
-                ? { key, meta: record.extracted, attributes: record.extractedAttributes || [], description: record.extractedDescription || '' }
-                : null;
+            const extraction = record && record.extracted ? storedExtraction(key, record) : null;
             await openEditor({ extraction, record, mode: 'save' });
         }
 
@@ -4078,14 +4174,15 @@
                     it.placeholder = !it.imageDataUrl;
                 }
                 let bytes = await renderPdfBytes(Theme.buildInvoiceDocument(model));
-                if (model.receiptPhoto && order.receiptPhoto) {
-                    bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: order.receiptPhoto.filename || 'versandnachweis.jpg', mimeType: order.receiptPhoto.mimeType, description: 'Versandnachweis – Foto der Sendung' }]);
-                }
                 const effective = effectivePurchaseOrder(order);
                 const title = sanitizeFilename((effective.items && effective.items[0] && effective.items[0].title) || '', 160);
                 // Rechnungsdatum = Zahldatum (wie im Dokument)
                 const documentLabel = model.documentLabel;
                 const filename = `${effective.paidDate || effective.soldDate || formatDateIso()} ${sanitizeFilename(brand)} ${documentLabel} ${order.orderId} ${title}${others.length ? ` + ${others.length} weitere` : ''}.pdf`;
+                if (model.receiptPhoto && order.receiptPhoto) {
+                    const ext = /png/i.test(order.receiptPhoto.mimeType || '') ? '.png' : '.jpg';
+                    bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: `Versandnachweis${ext}`, mimeType: order.receiptPhoto.mimeType, description: 'Versandnachweis – Foto der Sendung' }], filename.replace(/\.pdf$/i, ''));
+                }
                 const settings = store.get();
                 const url = deliverPdf(bytes, filename, settings.deliveryMode, {
                     saveAs: Boolean(settings.invoiceSaveAs),
@@ -4141,7 +4238,7 @@
                 record = key ? await dbGet('records', key) : null;
                 if (!record || !record.extracted) return;
             }
-            const extraction = { key, meta: record.extracted, attributes: record.extractedAttributes || [], description: record.extractedDescription || '' };
+            const extraction = storedExtraction(key, record);
             const edited = await openEditor({ extraction, record, mode: 'invoice' });
             if (!edited || edited.action !== 'invoice') return;
             if (edited.orderError) {
@@ -4498,7 +4595,7 @@
                 );
                 return bar;
             }
-            const reviewBtn = mk('📝 Prüfen', 'Alle Felder dieser Konversation prüfen/ändern (gruppiert), auch Beleg-Angaben', ghost, () => run({ review: true }));
+            const reviewBtn = mk('📝 Prüfen', 'Felder dieser Konversation sofort (gespeicherter Stand) prüfen/ändern; „↻ Neu einlesen“ im Dialog liest den Chat neu ein', ghost, () => run({ review: true }));
             // ⚙️ entfällt in der Leiste: Einstellungen über das Zahnrad in der Kopfzeile bzw. das Tampermonkey-Menü (Rückmeldung 18.12.2026)
             bar.append(
                 mk('📄 PDF-Export', 'PDF mit Nachrichtenverlauf, Anzeige & Bildern erstellen', '', () => run()),
@@ -4532,7 +4629,7 @@
                 // Fehlende Angaben (letzter Export + manuelle Werte) -> „📝 Prüfen“ orange
                 const missing = rec && rec.extracted ? missingFieldLabels({ ...rec.extracted, ...(rec.overrides || {}) }) : [];
                 reviewBtn.classList.toggle(`${UI_PREFIX}-btn--attention`, missing.length > 0);
-                reviewBtn.title = missing.length ? `Es fehlen Angaben: ${missing.join(', ')} – hier ergänzen` : 'Alle Felder dieser Konversation prüfen/ändern (gruppiert), auch Beleg-Angaben';
+                reviewBtn.title = missing.length ? `Es fehlen Angaben: ${missing.join(', ')} – hier ergänzen` : 'Felder dieser Konversation sofort (gespeicherter Stand) prüfen/ändern; „↻ Neu einlesen“ im Dialog liest den Chat neu ein';
                 if (convInvoiceBtn) {
                     const meta = rec && rec.extracted ? { ...rec.extracted, ...(rec.overrides || {}) } : {};
                     const order = /^\d+$/.test(String(meta.adId || '')) ? await dbGet('orders', String(meta.adId)) : null;
@@ -4663,6 +4760,11 @@ ${signature}`;
         DEFAULT_KA_PAYMENT_METHODS,
         filterMessages,
         messageKey,
+        messageIndexOf,
+        afterCutoff,
+        cutoffDate,
+        cutoffFrom,
+        attachmentNames,
         dateAutoDot,
         paypalFee,
         kleinanzeigenPriceCompute,
