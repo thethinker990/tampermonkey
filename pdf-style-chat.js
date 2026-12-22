@@ -1,11 +1,11 @@
 /**
  * PdfSharedTheme – Nachrichten-Stylesheet: Chat-Meta, Bubbles, Preisvorschläge, Systemnachrichten, Chat-PDF.
- * Version: 4.9.1
+ * Version: 4.10.1
  *
  * buildExportDocument setzt Nachrichtenverlauf + Artikelseite zusammen; setzt pdf-style-core.js und pdf-style-article.js voraus.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-chat.js?v=4.9.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-chat.js?v=4.10.1
  */
 (function (global) {
     'use strict';
@@ -121,6 +121,8 @@
             caps.paymentMethod ? [L.PAYMENT_METHOD, { text: meta.paymentMethod || 'n/a', bold: !isNa(meta.paymentMethod) }] : null,
             [L.TRACKING_ID, isNa(meta.trackingId) ? 'n/a' : buildLinkCell(meta.trackingId, meta.trackingUrl || '', meta.trackingCarrier || '')],
             meta.returnTrackingId ? [L.RETURN_TRACKING_ID, isNa(meta.returnTrackingId) ? 'n/a' : buildLinkCell(meta.returnTrackingId, meta.returnTrackingUrl || '', meta.returnTrackingCarrier || '')] : null,
+            meta.returnTrackingId && !isNa(meta.returnShippedDate) ? [L.RETURN_SHIPPED, String(meta.returnShippedDate)] : null,
+            meta.returnTrackingId && !isNa(meta.returnDeliveredDate) ? [L.RETURN_DELIVERED, String(meta.returnDeliveredDate)] : null,
             [L.CREATED_DATE, formatDateWithRelativeAge(meta.createdAt, 'days', meta.transactionDate)],
             [L.BUYER_NAME, linkOrText(meta.buyerName, meta.buyerUrl)],
             [L.SELLER_NAME, linkOrText(meta.sellerName, meta.sellerUrl)],

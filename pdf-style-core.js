@@ -1,18 +1,18 @@
 /**
  * PdfSharedTheme – Core-Stylesheet (pdfmake) für alle Marktplatz-PDFs: Tokens, Schriften, Emojis, Datum, Geld, Links, Tabellen, Galerie, Fußzeile.
- * Version: 4.9.1
+ * Version: 4.10.1
  *
  * Wird von pdf-style-article.js (Artikel), pdf-style-chat.js (Nachrichten) und pdf-style-invoice.js (Rechnung, Berichte) genutzt.
  * Öffentliche Funktionen hängen an window.PdfSharedTheme, gemeinsame Bausteine für die anderen Stylesheets an window.PdfSharedTheme._ .
  * Ablauf/DB/Settings/Toast liegen in marketplace-export-core.js; Datenmodell siehe specs/001-marketplace-pdf-export/plan.md.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-core.js?v=4.9.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-core.js?v=4.10.1
  */
 (function (global) {
     'use strict';
 
-    const LIB_VERSION = '4.9.1';
+    const LIB_VERSION = '4.10.1';
 
     const MONTH_SHORT_DE = Object.freeze([
         'Jan.', 'Feb.', 'Mär.', 'Apr.', 'Mai', 'Jun.',
@@ -43,6 +43,8 @@
         PAYMENT_METHOD: 'Zahlungsart',
         TRACKING_ID: 'Sendungsverfolgungsnummer',
         RETURN_TRACKING_ID: 'Rücksende-Sendungsnummer',
+        RETURN_SHIPPED: 'Rücksendung versandt am',
+        RETURN_DELIVERED: 'Rücksendung zugestellt am',
         // eBay-Verkäufer-Tabelle (Details in Rechnung/Excel)
         SALE_ITEM_PRICE: 'Artikelpreis',
         SALE_SHIPPING: 'Versanderlös',
@@ -64,9 +66,10 @@
         },
         themes: {
             kleinanzeigen: {
-                headerFill: '#f0fdf4',
-                headerBorder: '#1d4b00',
-                headerText: '#111827',
+                // Titelbox in Kleinanzeigen-Grün (Fläche wie die Hinweis-Pille, Rahmen = Markenfarbe; Rückmeldung 20.12.2026)
+                headerFill: '#e9f7c9',
+                headerBorder: '#b5e941',
+                headerText: '#1d4b00',
                 sectionHeaderColor: '#1d4b00',
                 bubble: {
                     radiusPt: 12,
@@ -1293,10 +1296,50 @@
         return currentNode.headlineLevel === 1 && followingNodesOnPage.length === 0;
     }
 
+    /* ==========================================================================
+     * EINSTELLBARE FARBEN (Einstellungen → Farben; Rückmeldung 20.12.2026)
+     * ========================================================================== */
+
+    // Schlüssel „Bereich.Name“: theme = Plattform-Theme, bubble/card = Teil des Themes, colors = gemeinsame Farben
+    const COLOR_FIELDS = Object.freeze([
+        ['theme.headerFill', 'Titelbox: Hintergrund'], ['theme.headerBorder', 'Titelbox: Rahmen'], ['theme.headerText', 'Titelbox: Text'],
+        ['theme.sectionHeaderColor', 'Abschnittsüberschriften'], ['colors.textPrimary', 'Text in Tabellen'], ['colors.textLabel', 'Tabellen: Beschriftung'],
+        ['colors.tableBorder', 'Tabellen: Rahmen'], ['colors.tableRowEven', 'Tabellen: Streifen'], ['colors.tableRowOdd', 'Tabellen: zweite Zeilenfarbe'],
+        ['colors.link', 'Links'], ['bubble.outboundFill', 'Eigene Chatblase: Hintergrund'], ['bubble.outboundText', 'Eigene Chatblase: Text'],
+        ['bubble.inboundFill', 'Partner-Chatblase: Hintergrund'], ['bubble.inboundText', 'Partner-Chatblase: Text'], ['bubble.inboundBorder', 'Partner-Chatblase: Rahmen'],
+        ['card.border', 'Systemnachrichten: Rahmen'], ['colors.descBoxBg', 'Beschreibung: Hintergrund'], ['colors.textMuted', 'Grauer Text (Fußzeile, Bildunterschriften)']
+    ]);
+    const COLOR_BASE = JSON.parse(JSON.stringify({ themes: TOKENS.themes, colors: TOKENS.colors }));
+
+    /** Standardfarben einer Plattform als { 'Bereich.Name': '#rrggbb' } ('' = ohne, z. B. kein Blasenrahmen). */
+    function colorDefaults(platform) {
+        const theme = COLOR_BASE.themes[resolvePlatform(platform)];
+        return Object.fromEntries(COLOR_FIELDS.map(([path]) => {
+            const [scope, name] = path.split('.');
+            const src = scope === 'colors' ? COLOR_BASE.colors : scope === 'theme' ? theme : theme[scope];
+            return [path, (src && src[name]) || ''];
+        }));
+    }
+
+    /** Farben setzen: erst Standard, dann eigene Werte (#rrggbb). Gilt für alle danach erzeugten PDFs dieser Seite. */
+    function applyColors(platform, overrides = {}) {
+        const key = resolvePlatform(platform);
+        const theme = TOKENS.themes[key];
+        Object.assign(theme, JSON.parse(JSON.stringify(COLOR_BASE.themes[key])));
+        Object.assign(TOKENS.colors, COLOR_BASE.colors);
+        for (const [path, value] of Object.entries(overrides || {})) {
+            if (!/^#[0-9a-f]{6}$/i.test(String(value))) continue;
+            const [scope, name] = path.split('.');
+            const target = scope === 'colors' ? TOKENS.colors : scope === 'theme' ? theme : theme[scope];
+            if (target && Object.prototype.hasOwnProperty.call(target, name)) target[name] = value;
+        }
+    }
+
     global.PdfSharedTheme = {
         VERSION: LIB_VERSION,
         isNa, cleanTextPreserveEmojis, extractTextFromNodePreserveEmojis, parseAnyDateParts, normalizeMessageTimestamp, formatDateWithRelativeAge,
         formatExportTimestamp, parseMoney, formatMoneyText, moneyGroupNeedsDecimals, sumMoney, prepareFonts,
+        COLOR_FIELDS, colorDefaults, applyColors,
         // Gemeinsame Bausteine für die übrigen Stylesheets (kein öffentliches API)
         _: {
             LIB_VERSION, MONTH_SHORT_DE, META_LABELS, TOKENS, getMeasureContext, prepareFonts,

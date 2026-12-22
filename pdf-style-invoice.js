@@ -1,11 +1,11 @@
 /**
  * PdfSharedTheme – Rechnungs-Stylesheet: Rechnung (DIN 5008 Form B, hochkant), Verkaufs- und Kaufbericht (quer).
- * Version: 4.9.1
+ * Version: 4.10.1
  *
  * Geschäftsdokumente ohne Chat-Bausteine; setzt pdf-style-core.js voraus.
  *
  * Einbindung (Reihenfolge: core, article, chat, invoice; Versions-Parameter erzwingt Neuladen aus dem Tampermonkey-Cache):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.9.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/pdf-style-invoice.js?v=4.10.1
  */
 (function (global) {
     'use strict';
@@ -132,7 +132,7 @@
         };
 
         // Kleinanzeigen (idLabel gesetzt): links Anzeigen-ID, Zahlungsart, Datumsangaben; rechts Dienstleister, Nummer, Versand, Zustellung.
-        // Versandservice und -dienstleister sind dasselbe -> nur eine Zeile. Abholung: „Abholung am“ statt Versand/Zustellung.
+        // Versandservice und -dienstleister sind dasselbe -> nur eine Zeile. Abholung: „Abgeholt am“ statt Versand/Zustellung.
         const paymentRow = ['Zahlungsart', o.paymentMethod ? valueOrLink(o.paymentMethod.label, o.paymentMethod.url) : ''];
         const orderTable = labelValueTable(o.idLabel ? [
             paymentRow,
@@ -149,7 +149,7 @@
         const service = o.shippingService || o.shippingCarrier || 'n/a';
         const shippingTable = labelValueTable(inv.pickup ? [
             [o.idLabel ? 'Versanddienstleister' : 'Versandservice', 'n/a'],
-            ['Abholung am', o.shippedDate]
+            ['Abgeholt am', o.shippedDate]
         ] : [
             [o.idLabel ? 'Versanddienstleister' : 'Versandservice', service],
             ['Sendungsnummer', valueOrLink(o.trackingId, o.trackingUrl)],
@@ -174,18 +174,20 @@
         }
 
         const neg = (c) => (c === null || c === undefined ? null : -Math.abs(c));
+        // Abholung: keine Zeilen „Versanderlös“/„Versandkosten“ (Rückmeldung 20.12.2026)
+        const shipRow = (row) => (inv.pickup ? [] : [row]);
         const sumRows = (inv.purchase ? [
             ['Artikelpreis gesamt', a.itemsTotal],
-            ['Versandkosten', a.shipping],
+            ...shipRow(['Versandkosten', a.shipping]),
             ...(a.fees ? [[a.fees < 0 ? 'Rabatt' : 'Gebühren', a.fees]] : []),
             ...(a.refund ? [['Rückerstattung', neg(a.refund)]] : []),
             ['Gesamtbetrag', a.total, true]
         ] : [
             ['Artikelpreis gesamt', a.itemsTotal],
-            ['Versanderlös', a.shippingCharged],
+            ...shipRow(['Versanderlös', a.shippingCharged]),
             ['Zwischensumme', a.subtotal, true],
             ['Erstattungen / Rabatt', neg(a.refund)],
-            [`Versandkosten${inv.shippingActualLabel ? ` (${inv.shippingActualLabel})` : ''}`, neg(a.shippingActual)],
+            ...shipRow([`Versandkosten${inv.shippingActualLabel ? ` (${inv.shippingActualLabel})` : ''}`, neg(a.shippingActual)]),
             ['Transaktionsgebühren', neg(a.transactionFee)],
             ['Anzeigengebühren', neg(a.adFee)],
             ['Gesamtbetrag', a.total, true]

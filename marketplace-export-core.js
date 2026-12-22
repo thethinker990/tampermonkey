@@ -1,19 +1,19 @@
 /**
  * MarketplaceExportCore – gemeinsame Ablauf-Bibliothek für alle Marktplatz-PDF-Exporter.
- * Version: 4.9.1
+ * Version: 4.10.1
  *
  * Verantwortung: Export-Pipeline, IndexedDB (Overrides je Konversation), Einstellungs-/Feld-Popup,
  * Toasts, HTTP/Bilder, Übersetzung (DeepL -> lokales LLM), Ollama-Client, PDF-Auslieferung.
  * Darstellung macht PdfSharedTheme (pdf-style-*.js), Seiten-Auslesen der jeweilige Adapter.
  *
  * Einbindung (Reihenfolge: pdfmake, vfs_fonts, pdf-lib, [xlsx], pdf-style-core, -article, -chat, [-invoice], Core):
- * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.9.1
+ * // @require https://raw.githubusercontent.com/thethinker990/tampermonkey/main/marketplace-export-core.js?v=4.10.1
  * Benötigte Grants im Userscript: GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_listValues
  */
 (function (global) {
     'use strict';
 
-    const VERSION = '4.9.1';
+    const VERSION = '4.10.1';
     const DB_NAME = 'MarketplacePdfExport';
     const DB_VERSION = 3;
     const UI_PREFIX = 'mpe';
@@ -229,6 +229,20 @@
     function formatDateIso(date = new Date()) {
         const p = (n) => String(n).padStart(2, '0');
         return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
+    }
+
+    // Bausteine des Dateinamens, in den Einstellungen per Drag & Drop angeordnet; jeder Baustein höchstens einmal (Rückmeldung 20.12.2026)
+    const FILENAME_PARTS = [['date', 'Datum'], ['platform', 'Plattform'], ['id', 'Anzeigen-ID / Bestellnummer'], ['type', 'Dokumentart (Chat, Rechnung, …)'], ['title', 'Titel'], ['status', 'Status (z. B. Verkauft)'], ['partner', 'Gesprächspartner']];
+    const DEFAULT_FILENAME_PARTS = ['date', 'platform', 'id', 'type', 'title'];
+    /** Dateiname aus den gewählten Bausteinen; leere bzw. „n/a“-Werte entfallen. values: {date, platform, id, type, title, status, partner, titleMax} */
+    function buildFilename(parts, values) {
+        const known = (p, i, a) => FILENAME_PARTS.some(([k]) => k === p) && a.indexOf(p) === i;
+        const list = (Array.isArray(parts) && parts.filter(known).length ? parts : DEFAULT_FILENAME_PARTS).filter(known);
+        const text = list.map((p) => {
+            const raw = cleanText(String(values[p] ?? ''));
+            return raw && !isNa(raw) ? sanitizeFilename(raw, p === 'title' ? values.titleMax || 90 : 40) : '';
+        }).filter(Boolean).join(' ');
+        return `${text || 'Export'}.pdf`;
     }
 
     /** "18.10.2026" / "2026-10-18" / "18. Okt 2026" -> "2026-10-18" (oder null) */
@@ -791,6 +805,29 @@
         const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(String(cutoff || ''));
         return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), m[4] ? Number(m[4]) : 23, m[5] ? Number(m[5]) : 59, 0) : null;
     }
+    /**
+     * Exportzeitpunkt bei eingeschränkten Nachrichten (Rückmeldung 22.12.2026): Mitte zwischen der letzten exportierten (x) und der
+     * folgenden weggelassenen Nachricht (y); fällt sie auf 00:00–05:59, die nähere Grenze 00:0m bzw. 06:0m (m = 1–9, fest je Nachrichtenpaar),
+     * sofern sie zwischen x und y liegt. Ohne weggelassene Folgenachricht null (= jetzt).
+     */
+    function exportMomentFor(all, kept) {
+        if (!kept || !kept.length || kept.length === (all || []).length) return null;
+        const last = kept[kept.length - 1];
+        const index = all.indexOf(last);
+        if (index === all.length - 1) return null;
+        const x = cutoffDate(messageMoment(last));
+        const next = all[index + 1];
+        const nextMoment = messageMoment(next);
+        // ohne Uhrzeit: Tagesbeginn der Folgenachricht
+        const y = nextMoment.length === 10 ? new Date(`${nextMoment}T00:00:00`) : cutoffDate(nextMoment);
+        if (!x || !y || y <= x) return x;
+        const mid = new Date((x.getTime() + y.getTime()) / 2);
+        if (mid.getHours() >= 6) return mid;
+        const minute = 1 + (parseInt(hashText(`${messageKey(last)}|${messageKey(next)}`).split('-')[1], 36) % 9);
+        const at = (hour) => new Date(mid.getFullYear(), mid.getMonth(), mid.getDate(), hour, minute, 0);
+        const candidates = mid.getHours() < 3 ? [at(0), at(6)] : [at(6), at(0)];
+        return candidates.find((d) => d > x && d < y) || mid;
+    }
     /** Uhrzeit-Eingabe „930“/„9:30“/„09.30“ -> „09:30“; '' bei leer, null bei ungültig. */
     function normalizeTimeInput(raw) {
         const s = String(raw ?? '').trim();
@@ -900,7 +937,63 @@
         return findTrackingNumbers(texts)[0] || null;
     }
 
-    // group: Abschnitt im Prüfen-Dialog (Rückmeldung 18.12.2026): article, people, chat, money, document, other
+    const WEEKDAYS_DE = ['sonntag', 'montag', 'dienstag', 'mittwoch', 'donnerstag', 'freitag', 'samstag'];
+    /** Datum einer Aussage relativ zur Nachricht: „heute“, „gestern“, „vorgestern“, „am Freitag“ (letzter Freitag bis einschließlich Nachrichtentag), „am 25.9.“. */
+    function statedDate(sentence, msgIso) {
+        const base = new Date(`${msgIso}T12:00:00Z`);
+        const shift = (days) => new Date(base.getTime() - days * DAY_MS).toISOString().slice(0, 10);
+        const s = sentence.toLowerCase();
+        const explicit = /\b(\d{1,2})\.(\d{1,2})\.(\d{2,4})?(?!\d)/.exec(s);
+        if (explicit) {
+            const year = explicit[3] ? (explicit[3].length === 2 ? `20${explicit[3]}` : explicit[3]) : msgIso.slice(0, 4);
+            const iso = `${year}-${explicit[2].padStart(2, '0')}-${explicit[1].padStart(2, '0')}`;
+            const sane = !Number.isNaN(Date.parse(`${iso}T00:00:00Z`));
+            if (sane) return iso > msgIso && !explicit[3] ? `${Number(year) - 1}${iso.slice(4)}` : iso;
+        }
+        if (/\bvorgestern\b/.test(s)) return shift(2);
+        if (/\bgestern\b/.test(s)) return shift(1);
+        const day = WEEKDAYS_DE.findIndex((d) => new RegExp(`\\b${d}\\b`).test(s));
+        if (day >= 0) return shift((base.getUTCDay() - day + 7) % 7);
+        return msgIso;
+    }
+
+    /**
+     * Zahlung, Versand und Erhalt aus Chataussagen (Rückmeldung 20.12.2026): Käufer „überwiesen/bezahlt“ = Zahldatum, Verkäufer
+     * „versandt/verschickt“ (auch „am Freitag“) = Versanddatum, Käufer „erhalten/angekommen“ = Zustelldatum. Fragen, Verneinungen und
+     * Ankündigungen zählen nicht. Rückgabe {paidDate, shippedDate, deliveredDate} als TT.MM.JJJJ bzw. ''.
+     */
+    function chatDealDates(messages, role) {
+        const out = { paidDate: '', shippedDate: '', deliveredDate: '' };
+        // Wortgrenzen auch vor/nach Umlauten (\b kennt nur ASCII)
+        const words = (alts) => new RegExp(`(?<!\\p{L})(?:${alts})(?!\\p{L})`, 'u');
+        const rules = [
+            ['paidDate', 'buyer', words('überwiesen|bezahlt|gezahlt|zahlung (?:ist )?(?:raus|unterwegs|erfolgt)|geld (?:ist )?(?:raus|unterwegs)')],
+            ['paidDate', 'seller', words('(?:geld|zahlung|betrag|überweisung) (?:ist )?(?:angekommen|eingegangen|erhalten)|(?:zahlung|geld) erhalten')],
+            ['shippedDate', 'seller', words('versendet|verschickt|versandt|abgeschickt|losgeschickt|aufgegeben|abgegeben|eingeliefert|zur post gebracht')],
+            ['deliveredDate', 'buyer', words('erhalten|angekommen|eingetroffen|bekommen|ist (?:heute )?(?:da|gekommen)')]
+        ];
+        const skip = words('nicht|noch kein|keine?n?|nie|wann|wird|werde|würde|sobald|morgen|übermorgen');
+        const offTopic = { deliveredDate: /nachricht|mail|geld|zahlung|betrag|überweisung|link|code|angebot|anfrage|rechnung|nummer/ };
+        for (const m of messages || []) {
+            if ((m.kind && m.kind !== 'text') || !m.text) continue;
+            const iso = messageMoment(m).slice(0, 10);
+            if (!iso) continue;
+            const side = (m.isOwn ? role : role === 'BUYER' ? 'SELLER' : 'BUYER') === 'BUYER' ? 'buyer' : 'seller';
+            // Sätze: an ! ? Zeilenumbruch und an „. “ vor Großbuchstaben (Datumsangaben wie „25.9.“ bleiben ganz)
+            for (const sentence of String(m.text).split(/(?<=[!?\n])|(?<=\.)\s+(?=\p{Lu})/u)) {
+                const s = sentence.toLowerCase();
+                if (s.includes('?') || skip.test(s)) continue;
+                for (const [key, who, re] of rules) {
+                    if (out[key] || who !== side || !re.test(s) || (offTopic[key] && offTopic[key].test(s))) continue;
+                    out[key] = dateDe(statedDate(s, iso));
+                }
+            }
+        }
+        return out;
+    }
+
+    // group: Abschnitt im Prüfen-Dialog (Rückmeldungen 18.12. und 20.12.2026); Gruppe und Name je Feld in den Einstellungen änderbar.
+    // pickerFrom: Kalender beginnt beim Datum dieses Feldes, solange das eigene leer ist (Rückmeldung 20.12.2026)
     const LOCAL_FIELDS = [
         { key: 'role', label: 'Eigene Rolle', type: 'select', options: [['BUYER', 'Käufer'], ['SELLER', 'Verkäufer']], group: 'people' },
         { key: 'adStatus', label: 'Status-Zusatz im Titel (z. B. Verkauft, Reserviert)', group: 'article' },
@@ -914,23 +1007,26 @@
         { key: 'category', label: 'Kategorie', group: 'article' },
         { key: 'adType', label: 'Anzeigentyp', group: 'article' },
         { key: 'location', label: 'Artikelstandort', group: 'article' },
-        { key: 'createdAt', label: 'Eingestellt am (TT.MM.JJJJ)', group: 'article' },
-        { key: 'listedPrice', label: 'Preis (Anzeige)', group: 'money' },
-        { key: 'listedShipping', label: 'Versand (Anzeige)', group: 'money' },
-        { key: 'price', label: 'Preis (vereinbart)', group: 'money' },
-        { key: 'quantity', label: 'Stückzahl', cap: 'conversationInvoice', group: 'money' },
-        { key: 'shipping', label: 'Versand (vereinbart)', group: 'money' },
-        { key: 'buyerProtection', label: 'Käuferschutz', cap: 'buyerProtection', group: 'money' },
-        { key: 'transactionFee', label: 'Transaktionsgebühren', cap: 'conversationInvoice', group: 'money' },
-        { key: 'adFee', label: 'Anzeigengebühren', cap: 'conversationInvoice', group: 'money' },
-        { key: 'refund', label: 'Erstattungen / Rabatt', cap: 'conversationInvoice', group: 'money' },
-        { key: 'trackingId', label: 'Sendungsnummer', group: 'document' },
-        { key: 'paymentMethod', label: 'Zahlungsart', type: 'select', options: PAYMENT_METHODS.map((p) => [p, p]), cap: 'paymentMethod', group: 'document' },
+        { key: 'createdAt', label: 'Eingestellt am (TT.MM.JJJJ)', type: 'date', group: 'article' },
+        { key: 'listedPrice', label: 'Preis (Anzeige)', group: 'listing' },
+        { key: 'listedShipping', label: 'Versand (Anzeige)', group: 'listing' },
+        { key: 'price', label: 'Preis (vereinbart)', group: 'deal' },
+        { key: 'quantity', label: 'Stückzahl', cap: 'conversationInvoice', group: 'deal' },
+        { key: 'shipping', label: 'Versand (vereinbart)', group: 'deal' },
+        { key: 'buyerProtection', label: 'Käuferschutz', cap: 'buyerProtection', group: 'transaction' },
+        { key: 'transactionFee', label: 'Transaktionsgebühren', cap: 'conversationInvoice', group: 'transaction' },
+        { key: 'adFee', label: 'Anzeigengebühren', cap: 'conversationInvoice', group: 'transaction' },
+        { key: 'refund', label: 'Erstattungen / Rabatt', cap: 'conversationInvoice', group: 'transaction' },
+        { key: 'paymentMethod', label: 'Zahlungsart', type: 'select', options: PAYMENT_METHODS.map((p) => [p, p]), cap: 'paymentMethod', group: 'transaction' },
+        // „Transaktionsdatum“ heißt seit 4.10.0 „Bezahlt am“ (Belegdatum und Dateiname); „Erworben am“ bleibt nur beim Verkauf (Haltedauer)
+        { key: 'transactionDate', label: 'Bezahlt am (TT.MM.JJJJ; Belegdatum und Dateiname)', type: 'date', group: 'transaction' },
         { key: 'trackingCarrier', label: 'Versandunternehmen', type: 'select', options: CARRIERS.map((c) => [c, c || '–']), group: 'document' },
-        { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ)', cap: 'conversationInvoice', group: 'document' },
-        { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', cap: 'conversationInvoice', group: 'document' },
-        { key: 'transactionDate', label: 'Transaktionsdatum für Dateiname (TT.MM.JJJJ)', group: 'document' },
-        { key: 'returnTrackingId', label: 'Rücksende-Sendungsnummer (leer = keine Rücksendung, „n/a“ = Rücksendung ohne Nummer)', group: 'other' },
+        { key: 'trackingId', label: 'Sendungsnummer', group: 'document' },
+        { key: 'shippedDate', label: 'Versand am (TT.MM.JJJJ)', type: 'date', pickerFrom: 'transactionDate', cap: 'conversationInvoice', group: 'document' },
+        { key: 'deliveredDate', label: 'Zugestellt am (TT.MM.JJJJ)', type: 'date', pickerFrom: 'shippedDate', cap: 'conversationInvoice', group: 'document' },
+        { key: 'returnTrackingId', label: 'Rücksende-Sendungsnummer (leer = keine Rücksendung, „n/a“ = Rücksendung ohne Nummer)', group: 'other', wide: true },
+        { key: 'returnShippedDate', label: 'Rücksendung versandt am (TT.MM.JJJJ)', type: 'date', pickerFrom: 'deliveredDate', group: 'other' },
+        { key: 'returnDeliveredDate', label: 'Rücksendung zugestellt am (TT.MM.JJJJ)', type: 'date', pickerFrom: 'returnShippedDate', group: 'other' },
         { key: 'buyerName', label: 'Nutzername des Käufers', group: 'people', side: 'BUYER' },
         { key: 'buyerRealName', label: 'Name des Käufers', cap: 'conversationInvoice', group: 'people', side: 'BUYER' },
         { key: 'buyerUrl', label: 'Profil-Link des Käufers', group: 'people', side: 'BUYER' },
@@ -941,7 +1037,7 @@
         { key: 'sellerAddress', label: 'Anschrift des Verkäufers (eine Zeile je Adresszeile)', type: 'textarea', rows: 3, cap: 'conversationInvoice', group: 'people', side: 'SELLER' },
         { key: 'sellerType', label: 'Verkäufer-Typ', group: 'people', side: 'SELLER' },
         { key: 'sellerInvoiceNumber', label: 'Rechnungsnummer des Verkäufers', cap: 'conversationInvoice', group: 'people', side: 'SELLER' },
-        { key: 'sellerActiveSince', label: 'Verkäufer aktiv seit (TT.MM.JJJJ)', group: 'people', side: 'SELLER' },
+        { key: 'sellerActiveSince', label: 'Verkäufer aktiv seit (TT.MM.JJJJ)', type: 'date', group: 'people', side: 'SELLER' },
         { key: 'attributesText', label: 'Artikelmerkmale (eine Zeile je „Name: Wert“)', type: 'textarea', rows: 6, group: 'article' },
         { key: 'description', label: 'Beschreibung', type: 'textarea', rows: 6, group: 'article' }
     ];
@@ -949,10 +1045,32 @@
         ['article', '1. Artikel'],
         ['people', '2. Verkäufer / Käufer'],
         ['chat', '3. Chat'],
-        ['money', '4. Preis / Transaktion'],
-        ['document', '5. Dokument'],
+        ['listing', '4.1 Preis (Anzeige)'],
+        ['deal', '4.2 Preis (vereinbart)'],
+        ['transaction', '4.3 Transaktion'],
+        ['document', '5. Dokumentation und Nachweise'],
         ['other', '6. Sonstiges']
     ];
+    // Gruppen bis 4.9.1 (gespeicherte Zuordnungen in den Einstellungen bleiben gültig)
+    const LEGACY_GROUPS = { money: 'deal' };
+    // Feld im Prüfen-Dialog -> Beschriftung im PDF (META_LABELS), beide in den Einstellungen umbenennbar
+    const PDF_LABEL_KEYS = {
+        adId: 'AD_ID', conversationId: 'CONV_ID', orderId: 'ORDER_ID', category: 'CATEGORY', adType: 'AD_TYPE', location: 'LOCATION',
+        createdAt: 'CREATED_DATE', listedPrice: 'LISTED_PRICE', listedShipping: 'LISTED_SHIPPING', price: 'AGREED_PRICE', shipping: 'AGREED_SHIPPING',
+        buyerProtection: 'BUYER_PROTECTION', paymentMethod: 'PAYMENT_METHOD', trackingId: 'TRACKING_ID', returnTrackingId: 'RETURN_TRACKING_ID',
+        returnShippedDate: 'RETURN_SHIPPED', returnDeliveredDate: 'RETURN_DELIVERED', buyerName: 'BUYER_NAME', sellerName: 'SELLER_NAME',
+        sellerType: 'SELLER_TYPE', sellerActiveSince: 'SELLER_SINCE'
+    };
+    // PDF-Beschriftungen ohne eigenes Dialogfeld
+    const PDF_ONLY_LABELS = ['SOURCE', 'LISTED_TOTAL', 'TOTAL_AMOUNT', 'SALE_ITEM_PRICE', 'SALE_SHIPPING', 'SALE_DEDUCTIONS', 'SALE_EARNINGS', 'LISTING_DURATION', 'PICKUP'];
+
+    /** Feldname, Gruppe und Gruppenname aus den Einstellungen (fieldLabels, fieldGroups, groupTitles) auf eine Felddefinition anwenden. */
+    function layoutField(f, settings = {}) {
+        const label = cleanText((settings.fieldLabels || {})[f.key] || '');
+        const group = (settings.fieldGroups || {})[f.key];
+        return { ...f, label: label || f.label, group: FIELD_GROUPS.some(([g]) => g === group) ? group : LEGACY_GROUPS[f.group] || f.group || 'other' };
+    }
+    const groupTitlesOf = (settings = {}) => FIELD_GROUPS.map(([g, t]) => [g, cleanText((settings.groupTitles || {})[g] || '') || t]);
 
     const attributesToText = (attrs) => (Array.isArray(attrs) ? attrs.map((a) => `${a.name}: ${a.value}`).join('\n') : '');
     const moneyFieldValue = (value) => String(value ?? '').replace(/\s*(?:EUR|€)\s*/gi, ' ').trim();
@@ -979,14 +1097,18 @@
         const off = [];
         const reasons = {};
         const hidden = [];
+        const labels = {};
         const mark = (keys, reason) => keys.forEach((k) => { off.push(k); reasons[k] = reasons[k] || reason; });
         const withShipping = /mit versand/i.test(String(v.adType || ''));
         if (isGiveaway(v.adType)) {
             mark(['listedPrice', 'price', 'buyerProtection', 'paymentMethod', 'returnTrackingId'], `Anzeigentyp „${v.adType}“: kein Preis, keine Zahlung`);
             if (!withShipping) mark(['listedShipping', 'shipping', 'trackingId', 'trackingCarrier'], 'Zu verschenken ohne Versand');
         }
-        if ((isPickup(v.listedShipping) && !isNa(v.listedShipping) && !withShipping) || isPickup(v.shipping) || v.paymentMethod === 'Bar bei Abholung') {
-            mark(['buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId', 'deliveredDate', 'shippingActual', 'shippingProduct'], 'Abholung bzw. „Bar bei Abholung“: kein Versand, keine Versandkosten, kein Käuferschutz');
+        if (pickupOf(v)) {
+            mark(['buyerProtection', 'trackingId', 'trackingCarrier', 'returnTrackingId', 'shippingActual', 'shippingProduct'], 'Abholung bzw. „Bar bei Abholung“: kein Versand, keine Versandkosten, kein Käuferschutz');
+            // Abholung: „Abgeholt am“ statt „Versand am“, „Zugestellt am“ entfällt (wie auf dem Beleg; Rückmeldung 20.12.2026)
+            labels.shippedDate = 'Abgeholt am (TT.MM.JJJJ)';
+            hidden.push('deliveredDate');
         }
         if (ctx.settings && v.paymentMethod && !isNa(v.paymentMethod) && !paymentFeeEnabled(ctx.settings, v.paymentMethod, v.role)) {
             mark(['buyerProtection'], `Zahlungsart „${v.paymentMethod}“: ${v.role === 'BUYER' ? 'kein Käuferschutz' : 'keine Gebühr'} (Einstellungen → Zahlungsarten); auf dem Beleg steht 0,00 EUR`);
@@ -999,7 +1121,44 @@
         const result = Array.from(new Set(off));
         result.reasons = reasons;
         result.hidden = hidden;
+        result.labels = labels;
         return result;
+    }
+
+    /** Abholung (Anzeige „Nur Abholung“ ohne Versandtyp, vereinbart „Abholung“ oder „Bar bei Abholung“). */
+    function pickupOf(v) {
+        const withShipping = /mit versand/i.test(String(v.adType || ''));
+        return (isPickup(v.listedShipping) && !isNa(v.listedShipping) && !withShipping && !/\d|^inkl/i.test(String(v.shipping || ''))) || isPickup(v.shipping) || v.paymentMethod === 'Bar bei Abholung';
+    }
+
+    /**
+     * Angaben, ohne die der Kleinanzeigen-Beleg unvollständig wäre (Rahmen rot im Prüfen-Dialog; alle vorhanden = Beleg ohne Dialog).
+     * values = Feldwerte wie im Prüfen-Dialog (inkl. Beleg-Angaben shippingActual/shippingProduct), ctx = { settings }.
+     */
+    function invoiceMissing(values, ctx = {}) {
+        const v = values || {};
+        const has = (k) => !isNa(v[k]) && String(v[k] ?? '').trim() !== '';
+        const missing = [];
+        const need = (k, ok = has(k)) => { if (!ok) missing.push(k); };
+        const pickup = pickupOf(v);
+        if (!isGiveaway(v.adType)) {
+            need('price', toCents(v.price, true) !== null);
+            need('shipping');
+            need('paymentMethod', has('paymentMethod') || pickup);
+        }
+        need('transactionDate', Boolean(toIsoDate(normalizeDateInput(v.transactionDate) || '')));
+        const date = (k) => need(k, Boolean(toIsoDate(normalizeDateInput(v[k]) || '')));
+        date('shippedDate');
+        if (!pickup) {
+            need('trackingCarrier');
+            date('deliveredDate');
+            if (v.role === 'SELLER') {
+                need('buyerAddress');
+                need('shippingActual', has('shippingActual') || has('shippingProduct'));
+            }
+            if (ctx.settings && has('paymentMethod') && paymentFeeEnabled(ctx.settings, v.paymentMethod, v.role === 'BUYER' ? 'BUYER' : 'SELLER')) need('buyerProtection');
+        }
+        return missing;
     }
 
     // Zahlungsarten mit Gebühr je Rolle (Einstellungen, Rückmeldung 18.12.2026): Käuferschutz zahlt der Käufer, Gebühr trägt der Verkäufer
@@ -1091,7 +1250,7 @@
         const role = meta.role === 'BUYER' ? 'BUYER' : 'SELLER';
         const giveaway = isGiveaway(meta.adType);
         const price = giveaway ? 0 : toCents(meta.price, true);
-        if (price === null) throw new Error('Vereinbarter Preis unbekannt – bitte im Dialog „📝 Prüfen“ unter „4. Preis / Transaktion“ eintragen');
+        if (price === null) throw fieldError('price', 'Vereinbarter Preis unbekannt – bitte im Dialog „📝 Prüfen“ unter „4.2 Preis (vereinbart)“ eintragen');
         const pickup = isPickup(meta.shipping) || meta.paymentMethod === 'Bar bei Abholung' || (isPickup(meta.listedShipping) && !/\d/.test(String(meta.shipping || '')) && !/^inkl/i.test(String(meta.shipping || '')));
         const shipping = pickup ? 0 : toCents(meta.shipping, true) || 0;
         const paypal = /^paypal$/i.test(String(meta.paymentMethod || '').trim());
@@ -1116,7 +1275,7 @@
             pickup,
             shippedDate: toIsoDate(meta.shippedDate) || (pickup ? date : ''),
             deliveredDate: pickup ? date : toIsoDate(meta.deliveredDate) || '',
-            // Abholung: kein Versandservice (Beleg zeigt „n/a“ und „Abholung am“)
+            // Abholung: kein Versandservice (Beleg zeigt „n/a“ und „Abgeholt am“)
             shippingService: pickup || isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
             shippingCarrier: pickup || isNa(meta.trackingCarrier) ? '' : meta.trackingCarrier || '',
             trackingId: isNa(meta.trackingId) ? '' : meta.trackingId || '',
@@ -1299,7 +1458,23 @@
             .${UI_PREFIX}-field input,.${UI_PREFIX}-field select,.${UI_PREFIX}-field textarea{font:12.5px system-ui,sans-serif;padding:5px 6px;border:1px solid #d1d5db;border-radius:5px;background:#fff;color:#111827}
             .${UI_PREFIX}-field--changed input,.${UI_PREFIX}-field--changed select,.${UI_PREFIX}-field--changed textarea{border-color:#f59e0b;background:#fffbeb}
             .${UI_PREFIX}-modal select{appearance:auto!important;background-image:none!important;background-repeat:no-repeat!important;padding-right:24px}
-            .${UI_PREFIX}-field--missing input{border-color:#ef4444}
+            .${UI_PREFIX}-field--missing input,.${UI_PREFIX}-field--missing select,.${UI_PREFIX}-field--missing textarea{border-color:#ef4444;box-shadow:0 0 0 1px #ef4444}
+            .${UI_PREFIX}-field--error{outline:2px solid #dc2626;outline-offset:2px;border-radius:4px}
+            .${UI_PREFIX}-error{margin-top:10px;padding:8px 10px;border-radius:6px;background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;font:600 12.5px/1.4 system-ui,sans-serif}
+            .${UI_PREFIX}-stored{display:flex;gap:6px;align-items:flex-end;flex-wrap:wrap;margin:4px 0}
+            .${UI_PREFIX}-stored figure{margin:0;text-align:center;font-size:10.5px;color:#6b7280}
+            .${UI_PREFIX}-stored img{max-width:80px;max-height:64px;border:1px solid #d1d5db;border-radius:4px;display:block}
+            .${UI_PREFIX}-stored figure.${UI_PREFIX}-mainimg{margin-right:18px}
+            .${UI_PREFIX}-stored figure.${UI_PREFIX}-mainimg img{max-width:120px;max-height:96px;border:2px solid #16a34a}
+            .${UI_PREFIX}-navbody{display:flex;gap:14px;align-items:flex-start}
+            .${UI_PREFIX}-navbody>div{flex:1;min-width:0}
+            .${UI_PREFIX}-nav{position:sticky;top:0;display:flex;flex-direction:column;gap:2px;min-width:170px;padding-top:10px}
+            .${UI_PREFIX}-nav button{text-align:left;border:0;background:none;padding:5px 8px;border-radius:6px;font:12.5px system-ui,sans-serif;color:#111827;cursor:pointer;min-height:0}
+            .${UI_PREFIX}-nav button:hover{background:#f3f4f6}
+            .${UI_PREFIX}-nav button.${UI_PREFIX}-nav--active{background:#e5e7eb;font-weight:600}
+            .${UI_PREFIX}-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:12px;border:1px solid #9ca3af;background:#fff;font:12px system-ui,sans-serif;cursor:grab;user-select:none}
+            .${UI_PREFIX}-chip--used{background:#e0f2fe;border-color:#0284c7}
+            .${UI_PREFIX}-chips{display:flex;gap:6px;flex-wrap:wrap;min-height:30px;padding:4px;border:1px dashed #d1d5db;border-radius:6px;background:#fff}
             .${UI_PREFIX}-check{display:flex;align-items:center;gap:6px;font-size:12.5px;grid-column:1/-1}
             .${UI_PREFIX}-buttons{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
             .${UI_PREFIX}-modal--wide{width:920px}
@@ -1383,7 +1558,7 @@
      * Datumsfeld: freie Eingabe (z. B. „1.1.26“ -> „01.01.2026“ beim Verlassen) plus Kalender-Knopf (native Auswahl).
      * get() liefert TT.MM.JJJJ bzw. bei ungültiger Eingabe den Rohtext (Prüfung beim Speichern).
      */
-    function createDateInput(value, ariaLabel) {
+    function createDateInput(value, ariaLabel, { startFrom = null } = {}) {
         const box = document.createElement('span');
         box.className = `${UI_PREFIX}-date`;
         box.style.cssText = 'display:flex;gap:4px;align-items:center;position:relative';
@@ -1420,10 +1595,15 @@
             if (next !== input.value) input.value = next;
         });
         button.addEventListener('click', () => {
-            const iso = toIsoDate(normalizeDateInput(input.value) || '');
+            // leeres Feld: Kalender beim Datum des Bezugsfelds (z. B. „Zugestellt am“ ab „Versand am“) öffnen
+            const iso = toIsoDate(normalizeDateInput(input.value) || '') || (startFrom ? toIsoDate(normalizeDateInput(startFrom() || '') || '') : '');
             picker.value = iso || '';
-            if (typeof picker.showPicker === 'function') picker.showPicker();
-            else picker.click();
+            try {
+                if (typeof picker.showPicker === 'function') picker.showPicker();
+                else picker.click();
+            } catch {
+                picker.click(); // Browser ohne showPicker-Erlaubnis
+            }
         });
         picker.addEventListener('change', () => {
             if (picker.value) input.value = picker.value.split('-').reverse().join('.');
@@ -1438,11 +1618,29 @@
     const isDateField = (f) => f.type === 'date' || /\(TT\.MM\.JJJJ[,)]/.test(f.label || '');
 
     /**
+     * Kategorie-Text der Kleinanzeigen-Liste zuordnen -> [Haupt, Unter]. Freitext aus früheren Versionen („Haus & Garten Küche“)
+     * wird über den Anfang zugeordnet („Haus & Garten“ > „Küche & Esszimmer“), sonst bleibt der Text unverändert (Rückmeldung 20.12.2026).
+     */
+    function matchCategory(value, categories) {
+        const s = cleanText(String(value || ''));
+        if (!s || isNa(s)) return ['', ''];
+        const [a, b = ''] = s.split(/\s*(?:>|→)\s*/);
+        const list = categories || [];
+        const main = list.find((c) => c.name === a) || list.filter((c) => s.toLowerCase().startsWith(c.name.toLowerCase())).sort((x, y) => y.name.length - x.name.length)[0];
+        if (!main) return [a, b];
+        if (main.name === a && (!b || main.subs.includes(b))) return [a, b];
+        const rest = (main.name === a ? b : s.slice(main.name.length)).replace(/^[\s>→,-]+/, '').trim().toLowerCase();
+        const first = (x) => x.toLowerCase().split(/[\s&,-]+/)[0];
+        const sub = rest ? main.subs.find((x) => x.toLowerCase() === rest) || main.subs.find((x) => x.toLowerCase().startsWith(rest) || first(x) === rest.split(/\s+/)[0]) : '';
+        return [main.name, sub || (main.name === a ? b : '')];
+    }
+
+    /**
      * Generisches Formular-Popup.
      * sections: [{ title, hint, fields: [{ key, label, type, options, value, original, wide, hint, missing }] }]
      * buttons:  [{ label, value, primary }]  -> Promise<{ button, values }> bzw. null bei Abbruch
      */
-    function openForm({ title, hint, sections, buttons, validate, rules, compute, stickyTitle, footerNote, wide }) {
+    function openForm({ title, hint, sections, buttons, validate, rules, compute, stickyTitle, footerNote, wide, nav }) {
         return new Promise((resolve) => {
             document.getElementById(`${UI_PREFIX}-modal`)?.remove();
             const overlay = document.createElement('div');
@@ -1457,6 +1655,10 @@
             const wraps = new Map();
             const pairs = [];
             const sectionBoxes = [];
+            // Einstellungsseite: Seitennavigation links, Abschnitte rechts (Rückmeldung 20.12.2026)
+            const body = document.createElement('div');
+            if (nav) body.className = `${UI_PREFIX}-navbody`;
+            const content = nav ? document.createElement('div') : modal;
 
             for (const sec of sections) {
                 const box = document.createElement('div');
@@ -1466,6 +1668,17 @@
                 grid.className = `${UI_PREFIX}-grid`;
                 for (const f of sec.fields) {
                     const value = f.value === undefined || f.value === null ? '' : f.value;
+                    if (f.type === 'custom') {
+                        // eigener Baustein (z. B. Dateinamen-Baukasten, Versandkosten-Tabelle): render(box) -> { get }
+                        const box = document.createElement('div');
+                        box.className = `${UI_PREFIX}-field ${UI_PREFIX}-field--wide`;
+                        if (f.label) box.appendChild(document.createTextNode(f.label));
+                        const handle = f.render(box);
+                        grid.appendChild(box);
+                        inputs.set(f.key, () => handle.get());
+                        wraps.set(f.key, box);
+                        continue;
+                    }
                     if (f.type === 'checkbox') {
                         const lab = document.createElement('label');
                         lab.className = `${UI_PREFIX}-check`;
@@ -1502,6 +1715,24 @@
                         remove.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
                         remove.textContent = multi ? '✕ Alle entfernen' : '✕ Foto entfernen';
                         const list = () => (multi ? current : current ? [current] : []);
+                        // aktuell verwendete Bilder (z. B. gesicherte Anzeigenbilder): Hauptbild = Piktogramm auf dem Beleg, mit Abstand davor (Rückmeldung 20.12.2026)
+                        const stored = document.createElement('div');
+                        stored.className = `${UI_PREFIX}-stored`;
+                        const showStored = () => {
+                            const imgs = list().length ? [] : f.current || [];
+                            stored.replaceChildren(...imgs.map((img, i) => {
+                                const fig = document.createElement('figure');
+                                fig.className = i === 0 ? `${UI_PREFIX}-mainimg` : '';
+                                const el = document.createElement('img');
+                                el.src = img.dataUrl;
+                                el.title = img.filename || '';
+                                const cap = document.createElement('figcaption');
+                                cap.textContent = i === 0 ? 'Hauptbild (Beleg)' : `${i + 1}.`;
+                                fig.append(el, cap);
+                                return fig;
+                            }));
+                            stored.hidden = !imgs.length;
+                        };
                         const show = () => {
                             previews.replaceChildren(...list().map((img) => {
                                 const el = document.createElement('img');
@@ -1511,6 +1742,7 @@
                                 return el;
                             }));
                             remove.hidden = !list().length;
+                            showStored();
                         };
                         const accept = async (files) => {
                             for (const picked of Array.from(files || []).slice(0, multi ? 30 : 1)) {
@@ -1535,7 +1767,7 @@
                         remove.addEventListener('click', () => { current = multi ? [] : null; file.value = ''; status.textContent = ''; show(); });
                         show();
                         if (f.hint) status.textContent = f.hint;
-                        box.append(file, dropHint, previews, remove, status);
+                        box.append(stored, file, dropHint, previews, remove, status);
                         grid.appendChild(box);
                         inputs.set(f.key, () => current);
                         wraps.set(f.key, box);
@@ -1563,6 +1795,21 @@
                             return { m, cb, lab };
                         });
                         box.appendChild(listBox);
+                        // „Alle aktivieren“ / „Alle abwählen“ (Rückmeldung 20.12.2026)
+                        const allBar = document.createElement('div');
+                        allBar.style.cssText = 'display:flex;gap:6px;margin:2px 0 4px';
+                        for (const [label, on] of [['Alle aktivieren', true], ['Alle abwählen', false]]) {
+                            const b = document.createElement('button');
+                            b.type = 'button';
+                            b.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
+                            b.textContent = label;
+                            b.addEventListener('click', () => {
+                                boxes.forEach((x) => { x.cb.checked = on; });
+                                listBox.dispatchEvent(new Event('change', { bubbles: true }));
+                            });
+                            allBar.appendChild(b);
+                        }
+                        box.insertBefore(allBar, listBox);
                         grid.appendChild(box);
                         inputs.set(f.key, () => boxes.filter((b) => !b.cb.checked).map((b) => b.m.key));
                         // Stichtag (falls vorhanden) graut spätere Nachrichten aus
@@ -1623,7 +1870,7 @@
                         wrap.appendChild(document.createTextNode(f.label));
                         const row = document.createElement('div');
                         row.style.cssText = 'display:flex;gap:6px';
-                        const [mainVal, subVal] = String(value).split(/\s*(?:>|→)\s*/);
+                        const [mainVal, subVal] = matchCategory(value, f.categories);
                         const main = document.createElement('select');
                         const sub = document.createElement('select');
                         main.dataset.key = f.key;
@@ -1722,11 +1969,12 @@
                     wrap.className = `${UI_PREFIX}-field${f.wide || f.type === 'textarea' ? ` ${UI_PREFIX}-field--wide` : ''}${f.missing ? ` ${UI_PREFIX}-field--missing` : ''}`;
                     if (f.missing) wrap.dataset.missing = '1';
                     wrap.appendChild(document.createTextNode(f.label));
+                    wrap.dataset.label = f.label;
                     wraps.set(f.key, wrap);
                     wrap.dataset.original = f.original ?? '';
                     let input;
                     if (isDateField(f)) {
-                        const date = createDateInput(value, f.label);
+                        const date = createDateInput(value, f.label, { startFrom: f.pickerFrom ? () => (inputs.get(f.pickerFrom) ? inputs.get(f.pickerFrom)() : '') : null });
                         if (f.original !== undefined && String(f.original) !== String(value)) wrap.classList.add(`${UI_PREFIX}-field--changed`);
                         if (f.hint) date.input.title = f.hint;
                         wrap.appendChild(date.element);
@@ -1751,7 +1999,7 @@
                         input.value = value;
                     } else {
                         input = document.createElement('input');
-                        input.type = f.type === 'password' ? 'password' : 'text';
+                        input.type = f.type === 'password' ? 'password' : f.type === 'color' ? 'color' : 'text';
                         input.value = value;
                         input.autocomplete = 'off';
                         if (f.type === 'readonly') {
@@ -1782,8 +2030,27 @@
                     setters.set(f.key, (v) => { input.value = v; wrap.classList.add(`${UI_PREFIX}-field--changed`); });
                 }
                 box.appendChild(grid);
-                modal.appendChild(box);
-                sectionBoxes.push({ box, keys: sec.fields.map((f) => f.key) });
+                content.appendChild(box);
+                sectionBoxes.push({ box, keys: sec.fields.map((f) => f.key), title: sec.title });
+            }
+            if (nav) {
+                // Navigation: „Alle“ zeigt alles, sonst nur der gewählte Abschnitt
+                const menu = document.createElement('nav');
+                menu.className = `${UI_PREFIX}-nav`;
+                const select = (idx) => {
+                    sectionBoxes.forEach((s, i) => { s.box.hidden = idx >= 0 && i !== idx; });
+                    menu.querySelectorAll('button').forEach((b, i) => b.classList.toggle(`${UI_PREFIX}-nav--active`, i === idx + 1));
+                };
+                ['Alle', ...sectionBoxes.map((s) => s.title)].forEach((label, i) => {
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.textContent = label;
+                    b.addEventListener('click', () => select(i - 1));
+                    menu.appendChild(b);
+                });
+                body.append(menu, content);
+                modal.appendChild(body);
+                select(-1);
             }
 
             // Abhängige Felder (z. B. „Zu verschenken“ -> Preis/Versand) deaktivieren; Werte bleiben erhalten.
@@ -1798,6 +2065,8 @@
                     const list = rules(valuesNow());
                     const off = new Set(list);
                     const hidden = new Set(list.hidden || []);
+                    const required = new Set(list.missing || []);
+                    const labels = list.labels || {};
                     wraps.forEach((wrap, key) => {
                         const disabled = off.has(key) && !unlocked.has(key);
                         wrap.querySelectorAll('input,select,textarea,button').forEach((el) => {
@@ -1807,7 +2076,18 @@
                         });
                         wrap.style.opacity = disabled ? '0.45' : '';
                         wrap.style.display = hidden.has(key) ? 'none' : '';
-                        wrap.classList.toggle(`${UI_PREFIX}-field--missing`, !disabled && wrap.dataset.missing === '1');
+                        // Beschriftung je nach Lage (z. B. Abholung: „Abgeholt am“ statt „Versand am“)
+                        if (wrap.dataset.label && wrap.firstChild && wrap.firstChild.nodeType === 3) {
+                            const text = labels[key] || wrap.dataset.label;
+                            if (wrap.firstChild.nodeValue !== text) {
+                                wrap.firstChild.nodeValue = text;
+                                wrap.querySelectorAll('input:not([type=date]),select,textarea').forEach((el) => el.setAttribute('aria-label', text));
+                            }
+                        }
+                        const current = inputs.get(key) ? inputs.get(key)() : '';
+                        // rot: fehlt („n/a“) bzw. für den Beleg nötig und leer (Rückmeldung 20.12.2026)
+                        const empty = typeof current !== 'string' || isNa(current);
+                        wrap.classList.toggle(`${UI_PREFIX}-field--missing`, !disabled && !hidden.has(key) && ((wrap.dataset.missing === '1' && empty) || required.has(key)));
                         if (disabled) reasons.set(key, `Grau: ${(list.reasons && list.reasons[key]) || 'für diese Art der Übergabe nicht nötig'} – Klick schaltet das Feld frei.`);
                     });
                     for (const s of sectionBoxes) s.box.style.display = s.keys.length && s.keys.every((k) => hidden.has(k)) ? 'none' : '';
@@ -1824,7 +2104,7 @@
                 wraps.forEach((wrap, key) => {
                     const current = inputs.get(key) ? inputs.get(key)() : undefined;
                     const text = reasons.get(key)
-                        || (wrap.classList.contains(`${UI_PREFIX}-field--missing`) ? 'Rot umrandet: Wert fehlt („n/a“) – bitte ergänzen, sonst steht „n/a“ im PDF.' : '')
+                        || (wrap.classList.contains(`${UI_PREFIX}-field--missing`) ? 'Rot umrandet: Wert fehlt („n/a“) bzw. wird für den Beleg gebraucht – bitte ergänzen.' : '')
                         || (autoValues.has(key) && autoValues.get(key) === current ? 'Automatisch berechnet (z. B. PayPal-Gebühr aus Preis + Versand und den Einstellungen) – kann überschrieben werden.' : '')
                         || (wrap.classList.contains(`${UI_PREFIX}-field--changed`) ? `Orange: manuell geändert (ausgelesen: „${wrap.dataset.original || 'leer'}“). Gilt auch für künftige Exporte; „Konversation zurücksetzen“ stellt den Wert wieder her.` : '');
                     wrap.dataset.reason = text;
@@ -1891,6 +2171,24 @@
 
             const bar = document.createElement('div');
             bar.className = `${UI_PREFIX}-buttons`;
+            // Fehlermeldung im Dialog statt Meldung hinter dem Dialog; betroffenes Feld wird hervorgehoben (Rückmeldung 20.12.2026)
+            const errorBox = document.createElement('div');
+            errorBox.className = `${UI_PREFIX}-error`;
+            errorBox.setAttribute('role', 'alert');
+            errorBox.hidden = true;
+            const showError = (err) => {
+                modal.querySelectorAll(`.${UI_PREFIX}-field--error`).forEach((w) => w.classList.remove(`${UI_PREFIX}-field--error`));
+                errorBox.textContent = `⚠️ Ungültige Eingabe: ${err.message || err}`;
+                errorBox.hidden = false;
+                const wrap = err.field && wraps.get(err.field);
+                if (wrap) {
+                    wrap.classList.add(`${UI_PREFIX}-field--error`);
+                    const sec = sectionBoxes.find((s) => s.box.contains(wrap));
+                    if (sec) sec.box.hidden = false;
+                    wrap.scrollIntoView({ block: 'center' });
+                    wrap.querySelector('input:not([type=hidden]):not([type=date]),select,textarea')?.focus();
+                }
+            };
             if (footerNote) {
                 const note = document.createElement('span');
                 note.className = `${UI_PREFIX}-version`;
@@ -1918,7 +2216,7 @@
                             validate(b.value, values);
                         } catch (err) {
                             console.error('[MPE] Formularprüfung fehlgeschlagen:', err);
-                            toast(`Ungültige Eingabe: ${err.message || err}`, { type: 'error', sticky: true });
+                            showError(err);
                             return;
                         }
                     }
@@ -1926,7 +2224,7 @@
                 });
                 bar.appendChild(btn);
             }
-            modal.appendChild(bar);
+            modal.append(errorBox, bar);
             overlay.appendChild(modal);
             overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(null); });
             document.body.appendChild(overlay);
@@ -2452,6 +2750,13 @@
         };
     }
 
+    /** Fehler mit Feldbezug: der Dialog hebt das Feld hervor und zeigt die Meldung im Dialog. */
+    function fieldError(field, message) {
+        const err = new Error(message);
+        err.field = field;
+        return err;
+    }
+
     /** Formularwerte zurückschreiben: abweichende Beträge als manuelle Werte (Versandkosten als manueller Tarif), Erwerbsangaben. */
     function applyOrderEdits(order, values) {
         const buyer = order.role === 'BUYER';
@@ -2465,7 +2770,7 @@
             for (const [k, label] of PURCHASE_FIELDS) {
                 const raw = values[k];
                 const v = toCents(raw, k !== 'fees');
-                if (raw !== undefined && String(raw).trim() !== '' && v === null) throw new Error(`${label.replace(/ \(.*$/, '')} ist ungültig.`);
+                if (raw !== undefined && String(raw).trim() !== '' && v === null) throw fieldError(k, `${label.replace(/ \(.*$/, '')} ist ungültig.`);
                 entered[k] = v === null ? auto[k] : v;
             }
             if (PURCHASE_FIELDS.some(([k]) => entered[k] !== auto[k])) Object.assign(next.overrides, entered);
@@ -2482,7 +2787,7 @@
         const dateIso = (key, label) => {
             if (!Object.prototype.hasOwnProperty.call(values, key)) return undefined;
             const normalized = normalizeDateInput(values[key]);
-            if (normalized === null) throw new Error(`${label} ist ungültig. Bitte TT.MM.JJJJ verwenden.`);
+            if (normalized === null) throw fieldError(key, `${label} ist ungültig. Bitte TT.MM.JJJJ verwenden.`);
             return normalized ? toIsoDate(normalized) : '';
         };
         if (buyer && Object.prototype.hasOwnProperty.call(values, 'sellerName')) {
@@ -2506,7 +2811,7 @@
         if (buyer && Object.prototype.hasOwnProperty.call(values, 'receiptPhoto')) next.receiptPhoto = values.receiptPhoto || null;
         if (buyer) {
             const amounts = computePurchaseAmounts({ ...next, purchaseEdits: { ...next.purchaseEdits, fullRefund: false } });
-            if (amounts.refund > amounts.grossTotal) throw new Error('Der Erstattungsbetrag darf den ursprünglichen Gesamtbetrag nicht übersteigen.');
+            if (amounts.refund > amounts.grossTotal) throw fieldError('refund', 'Der Erstattungsbetrag darf den ursprünglichen Gesamtbetrag nicht übersteigen.');
         } else {
             const acquiredAt = dateIso('acquiredAt', 'Das Erwerbsdatum');
             next.acquisition = {
@@ -2592,6 +2897,8 @@
     // Kompakt: [Tarif, [gültig ab, Cent], …] – nur echte Preisänderungen. 2027: Genehmigung der Bundesnetzagentur stand am 19.11.2026 noch aus.
     const RATE_SEED = {
         'Deutsche Post': [
+            // Standardbrief: Bundesnetzagentur PM 11.12.2024 (0,85 -> 0,95) und 18.12.2026 (1,15 ab 01.01.2027, vorläufig genehmigt)
+            ['Standardbrief (20 g)', ['2024-01-01', 85], ['2025-01-01', 95], ['2027-01-01', 115]],
             ['Kompaktbrief (50 g)', ['2024-01-01', 100], ['2025-01-01', 110], ['2027-01-01', 125]],
             ['Großbrief (500 g)', ['2024-01-01', 160], ['2025-01-01', 180], ['2027-01-01', 235]],
             ['Maxibrief (1 kg)', ['2024-01-01', 275], ['2025-01-01', 290], ['2027-01-01', 500]],
@@ -2641,16 +2948,29 @@
     const DEFAULT_SHIPPING_RATES = Object.fromEntries(Object.entries(RATE_SEED).map(([carrier, rows]) =>
         [carrier, rows.map(([product, ...prices]) => ({ product, prices: prices.map(([validFrom, cents]) => ({ validFrom, cents })) }))]));
 
+    // später ergänzte Starttarife: kommen einmal in gespeicherte Tabellen; danach gelöscht bleibt gelöscht (Liste addedSeeds)
+    const LATER_SEEDS = { 'Deutsche Post': ['Standardbrief (20 g)'] };
+
     async function getShippingRates() {
         const rec = await dbGet('config', 'shippingRates');
         const carriers = rec ? rec.carriers : JSON.parse(JSON.stringify(DEFAULT_SHIPPING_RATES));
         for (const c of RATE_CARRIERS) if (!carriers[c]) carriers[c] = [];
-        if (rec) mergeSeedRates(carriers);
+        if (rec) mergeSeedRates(carriers, rec.addedSeeds || []);
         return carriers;
     }
 
-    /** Neue Startpreise (z. B. 2027) in eine gespeicherte Tabelle übernehmen; vorhandene Einträge und eigene Tarife bleiben unverändert. */
-    function mergeSeedRates(carriers) {
+    /**
+     * Neue Startpreise (z. B. 2027) in eine gespeicherte Tabelle übernehmen; vorhandene Einträge und eigene Tarife bleiben unverändert.
+     * Später ergänzte Starttarife (LATER_SEEDS) kommen hinzu, solange sie nicht schon einmal übernommen wurden (seen).
+     */
+    function mergeSeedRates(carriers, seen = []) {
+        for (const [carrier, names] of Object.entries(LATER_SEEDS)) {
+            for (const name of names) {
+                if (seen.includes(name) || (carriers[carrier] || []).some((p) => p.product === name)) continue;
+                const seed = DEFAULT_SHIPPING_RATES[carrier].find((p) => p.product === name);
+                carriers[carrier] = [JSON.parse(JSON.stringify(seed)), ...(carriers[carrier] || [])];
+            }
+        }
         for (const [carrier, products] of Object.entries(DEFAULT_SHIPPING_RATES)) {
             for (const seed of products) {
                 const own = (carriers[carrier] || []).find((p) => p.product === seed.product);
@@ -2664,7 +2984,7 @@
         return carriers;
     }
 
-    const saveShippingRates = (carriers) => dbPut('config', { key: 'shippingRates', carriers, updatedAt: new Date().toISOString() });
+    const saveShippingRates = (carriers) => dbPut('config', { key: 'shippingRates', carriers, addedSeeds: Object.values(LATER_SEEDS).flat(), updatedAt: new Date().toISOString() });
 
     /** Preis eines Tarifs, der am Datum gilt (letzte Preisänderung <= Datum). */
     function priceAt(product, dateIso) {
@@ -2712,7 +3032,6 @@
     async function openShippingRatesEditor() {
         injectStyles();
         const carriers = await getShippingRates();
-        let active = RATE_CARRIERS[0];
         return new Promise((resolve) => {
             document.getElementById(`${UI_PREFIX}-rates`)?.remove();
             const overlay = document.createElement('div');
@@ -2725,10 +3044,27 @@
                 overlay.remove();
                 resolve(saved);
             };
+            const editor = renderRatesEditor(modal, carriers, {
+                onCancel: () => close(false),
+                onSave: async () => {
+                    await saveShippingRates(editor.get());
+                    toast('🚚 Versandkosten gespeichert.', { type: 'success', timeoutMs: 3000 });
+                    close(true);
+                }
+            });
+            document.body.appendChild(overlay);
+        });
+    }
+
+    /** Versandkosten-Tabelle in host zeichnen (Popup oder Einstellungsseite); onSave/onCancel nur im Popup. Liefert { get } mit der bereinigten Tabelle. */
+    function renderRatesEditor(host, carriers, { onSave = null, onCancel = null } = {}) {
+        let active = RATE_CARRIERS[0];
+        const modal = host;
+        {
             const dates = () => Array.from(new Set(carriers[active].flatMap((p) => p.prices.map((x) => x.validFrom)))).sort();
             const render = () => {
                 const ds = dates();
-                modal.innerHTML = `<h3>🚚 Versandkosten (tatsächlich bezahlt)</h3><p class="${UI_PREFIX}-hint">Preis gilt ab dem Spaltendatum bis zur nächsten Preisänderung. Leeres Feld = unverändert gegenüber der vorherigen Spalte. Beträge in EUR (z. B. 6,19).</p>`;
+                modal.innerHTML = `${onSave ? '<h3>🚚 Versandkosten (tatsächlich bezahlt)</h3>' : ''}<p class="${UI_PREFIX}-hint">Preis gilt ab dem Spaltendatum bis zur nächsten Preisänderung. Leeres Feld = unverändert gegenüber der vorherigen Spalte. Beträge in EUR (z. B. 6,19).</p>`;
                 const tabs = document.createElement('div');
                 tabs.className = `${UI_PREFIX}-tabs`;
                 for (const c of RATE_CARRIERS) {
@@ -2805,20 +3141,20 @@
                             if (!p.prices.some((x) => x.validFrom === dateInput.value)) p.prices.push({ validFrom: dateInput.value, cents: cur ? cur.cents : null });
                         }
                         render();
-                    }),
-                    mk('Abbrechen', false, () => close(false)),
-                    mk('Speichern', true, async () => {
-                        for (const c of RATE_CARRIERS) carriers[c] = carriers[c].filter((p) => p.product.trim()).map((p) => ({ ...p, prices: p.prices.filter((x) => x.cents !== null) }));
-                        await saveShippingRates(carriers);
-                        toast('🚚 Versandkosten gespeichert.', { type: 'success', timeoutMs: 3000 });
-                        close(true);
                     })
                 );
+                if (onCancel) bar.append(mk('Abbrechen', false, onCancel));
+                if (onSave) bar.append(mk('Speichern', true, onSave));
                 modal.appendChild(bar);
             };
             render();
-            document.body.appendChild(overlay);
-        });
+        }
+        return {
+            get: () => {
+                for (const c of RATE_CARRIERS) carriers[c] = carriers[c].filter((p) => p.product.trim()).map((p) => ({ ...p, prices: p.prices.filter((x) => x.cents !== null) }));
+                return carriers;
+            }
+        };
     }
 
     /**
@@ -3001,7 +3337,7 @@
             buttons: [{ label: 'Abbrechen', value: null }, { label: 'Ja, ohne Zustelldatum erstellen', value: 'force' }, { label: 'Datum speichern und erstellen', value: 'save', primary: true }],
             validate: (button, values) => {
                 if (button !== 'save') return;
-                if (!normalizeDateInput(values.deliveredDate)) throw new Error('Bitte ein gültiges Zustelldatum (TT.MM.JJJJ) eintragen.');
+                if (!normalizeDateInput(values.deliveredDate)) throw fieldError('deliveredDate', 'Bitte ein gültiges Zustelldatum (TT.MM.JJJJ) eintragen.');
             }
         });
         if (!answer) return null;
@@ -3028,7 +3364,7 @@
             return next;
         }
         if (!interactive) {
-            toast(`⚠️ Versandkosten unbekannt (${s.reason}) – im Dialog „📝 Prüfen“ unter „4. Preis / Transaktion“ den Versandtarif wählen.`, { type: 'warn', sticky: true });
+            toast(`⚠️ Versandkosten unbekannt (${s.reason}) – im Dialog „📝 Prüfen“ unter „4.2 Preis (vereinbart)“ den Versandtarif wählen.`, { type: 'warn', sticky: true });
             return order;
         }
         return openOrderEditor(order, `⚠️ ${s.reason}.`);
@@ -3086,7 +3422,8 @@
             items: (order.items || []).map((i) => ({ ...i, itemUrl: ctx.itemUrl ? ctx.itemUrl(i.itemId) : '' })),
             amounts: a,
             receiptPhoto: purchase && order.receiptPhoto && order.receiptPhoto.dataUrl ? { dataUrl: order.receiptPhoto.dataUrl } : null,
-            shippingActualLabel: sa && sa.product ? [sa.carrier, sa.product].filter(Boolean).join(' ') : ''
+            // Tarif ohne Detailklammer: „Hermes M-Paket“ statt „Hermes M-Paket (Shop→Shop)“ (Pfeil fehlt in der PDF-Schrift; Rückmeldung 20.12.2026)
+            shippingActualLabel: sa && sa.product ? [sa.carrier, String(sa.product).replace(/\s*\([^()]*\)\s*$/, '')].filter(Boolean).join(' ') : ''
         };
     }
 
@@ -3236,7 +3573,91 @@
      * ========================================================================== */
 
     // group: Abschnitt der Einstellungsseite (Zahnrad in der Kopfzeile bzw. Tampermonkey-Menü, Rückmeldung 18.12.2026)
-    const SETTINGS_GROUPS = [['own', '👤 Eigene Angaben'], ['documents', '🧾 Belege & Zahlungsarten'], ['links', '🔗 Links'], ['services', '🔑 Dienste (API-Schlüssel, KI)'], ['export', '📄 Export']];
+    const SETTINGS_GROUPS = [['own', '👤 Eigene Angaben'], ['documents', '🧾 Belege & Zahlungsarten'], ['links', '🔗 Links'], ['services', '🔑 Dienste (API-Schlüssel, KI)'], ['export', '📄 Export'], ['filenames', '🏷️ Dateinamen'], ['fields', '🗂️ Felder & Gruppen'], ['colors', '🎨 Farben'], ['rates', '🚚 Versandkosten'], ['backup', '🗄️ Sicherung']];
+    // Felder des Prüfen-Dialogs außerhalb von LOCAL_FIELDS (Beleg-Angaben, Chat-Auswahl) – für „Felder & Gruppen“ in den Einstellungen
+    const EXTRA_FIELD_DEFS = [
+        { key: 'adImagesReplace', label: '🖼️ Bilder im PDF – Anzeigenbilder ersetzen', group: 'article' },
+        { key: 'adPageMode', label: 'Anzeige im Chat-PDF', group: 'chat' },
+        { key: 'messageCutoff', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle)', group: 'chat' },
+        { key: 'messageCutoffTime', label: 'Uhrzeit (HH:MM, leer = 23:59)', group: 'chat' },
+        { key: 'hiddenMessages', label: 'Nachrichten im Export', group: 'chat' },
+        { key: 'shippingProduct', label: 'Versandtarif', group: 'deal' },
+        { key: 'shippingActual', label: 'Versandkosten (tatsächlich bezahlt)', group: 'deal' },
+        { key: 'receiptPhoto', label: '📷 Versandnachweis: Foto von Paket/Brief', group: 'document' },
+        ...ACQUISITION_FIELDS.map((f) => ({ key: f.key, label: f.label, group: 'other' })),
+        { key: 'itemImage', label: '🖼️ Eigenes Artikelbild für den Beleg', group: 'other' }
+    ];
+
+    /** Baukasten für den Dateinamen: verwendete Bausteine (Reihenfolge per Ziehen bzw. ◀ ▶), freie Bausteine darunter; jeder höchstens einmal. */
+    function filenameBuilder(box, initial) {
+        let used = (Array.isArray(initial) && initial.length ? initial : DEFAULT_FILENAME_PARTS).filter((k, i, a) => FILENAME_PARTS.some(([p]) => p === k) && a.indexOf(k) === i);
+        const labelOf = (k) => (FILENAME_PARTS.find(([p]) => p === k) || [k, k])[1];
+        const example = { date: '2026-10-17', platform: 'Kleinanzeigen', id: '3509484726', type: 'Rechnung', title: 'Einmachglas Bügelverschluss', status: 'Verkauft', partner: 'Max' };
+        const usedRow = document.createElement('div');
+        usedRow.className = `${UI_PREFIX}-chips`;
+        usedRow.dataset.chips = 'used';
+        const freeRow = document.createElement('div');
+        freeRow.className = `${UI_PREFIX}-chips`;
+        freeRow.dataset.chips = 'free';
+        const preview = document.createElement('p');
+        preview.className = `${UI_PREFIX}-hint`;
+        let dragged = '';
+        const btn = (text, title, fn) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = text;
+            b.title = title;
+            b.setAttribute('aria-label', title);
+            b.style.cssText = 'border:0;background:none;padding:0 2px;cursor:pointer;min-height:0;font-size:11px';
+            b.addEventListener('click', (ev) => { ev.stopPropagation(); fn(); render(); });
+            return b;
+        };
+        const chip = (k, index) => {
+            const c = document.createElement('span');
+            c.className = `${UI_PREFIX}-chip${index >= 0 ? ` ${UI_PREFIX}-chip--used` : ''}`;
+            c.draggable = true;
+            c.dataset.part = k;
+            c.addEventListener('dragstart', (ev) => { dragged = k; if (ev.dataTransfer) ev.dataTransfer.setData('text/plain', k); });
+            if (index < 0) {
+                c.textContent = `+ ${labelOf(k)}`;
+                c.title = 'Klick fügt den Baustein hinten an';
+                c.addEventListener('click', () => { used.push(k); render(); });
+                return c;
+            }
+            c.append(
+                btn('◀', `${labelOf(k)} nach vorn`, () => { if (index > 0) used.splice(index - 1, 0, used.splice(index, 1)[0]); }),
+                document.createTextNode(labelOf(k)),
+                btn('▶', `${labelOf(k)} nach hinten`, () => { if (index < used.length - 1) used.splice(index + 1, 0, used.splice(index, 1)[0]); }),
+                btn('✕', `${labelOf(k)} entfernen`, () => { used.splice(index, 1); })
+            );
+            // Ablegen auf einem Baustein: davor einsortieren
+            c.addEventListener('dragover', (ev) => ev.preventDefault());
+            c.addEventListener('drop', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (!dragged || dragged === k) return;
+                used = used.filter((x) => x !== dragged);
+                used.splice(used.indexOf(k), 0, dragged);
+                render();
+            });
+            return c;
+        };
+        const render = () => {
+            usedRow.replaceChildren(...used.map((k, i) => chip(k, i)));
+            freeRow.replaceChildren(...FILENAME_PARTS.filter(([k]) => !used.includes(k)).map(([k]) => chip(k, -1)));
+            preview.textContent = `Beispiel: ${buildFilename(used, example)}`;
+        };
+        usedRow.addEventListener('dragover', (ev) => ev.preventDefault());
+        usedRow.addEventListener('drop', (ev) => { ev.preventDefault(); if (dragged) { used = [...used.filter((x) => x !== dragged), dragged]; render(); } });
+        freeRow.addEventListener('dragover', (ev) => ev.preventDefault());
+        freeRow.addEventListener('drop', (ev) => { ev.preventDefault(); if (dragged) { used = used.filter((x) => x !== dragged); render(); } });
+        const freeLabel = document.createElement('span');
+        freeLabel.className = `${UI_PREFIX}-hint`;
+        freeLabel.textContent = 'Freie Bausteine (schon verwendete fehlen hier):';
+        box.append(usedRow, freeLabel, freeRow, preview);
+        render();
+        return { get: () => (used.length ? [...used] : [...DEFAULT_FILENAME_PARTS]) };
+    }
     const COMMON_GLOBAL_FIELDS = [
         { key: 'ownFullName', label: 'Eigener Klarname', group: 'own' },
         { key: 'ownAddress', label: 'Eigene Anschrift für Rechnungen/Belege (ohne Name)', type: 'textarea', rows: 3, group: 'own' },
@@ -3251,7 +3672,10 @@
         { key: 'deliveryMode', label: 'Nach dem Erstellen', type: 'select', options: [['download', 'Nur herunterladen'], ['open', 'Nur im Tab öffnen'], ['both', 'Herunterladen und öffnen']], group: 'export' },
         { key: 'invoiceSaveAs', label: 'Rechnungen/Kaufbelege: „Speichern unter“ fragen (nur diese Dateien; Tampermonkey: Download-Modus „Browser-API“, .pdf in der Whitelist)', type: 'checkbox', group: 'export' },
         { key: 'attachOriginals', label: 'Originalbilder als PDF-Anhang einbetten', type: 'checkbox', group: 'export' },
-        { key: 'reviewBeforeExport', label: 'Vor jedem Export das Feld-Popup zeigen', type: 'checkbox', group: 'export' }
+        { key: 'combineChatAndAd', label: 'Chat und Anzeige in einem PDF (sonst nur Chat; je Konversation im Dialog „📝 Prüfen“ → 3. Chat änderbar)', type: 'checkbox', group: 'export' },
+        { key: 'reviewBeforeExport', label: 'Vor jedem Export das Feld-Popup zeigen', type: 'checkbox', group: 'export' },
+        { key: 'backupFolder', label: 'Ordner im Download-Ordner für Sicherungen (leer = direkt in Downloads; Tampermonkey: Download-Modus „Browser-API“, .json in der Whitelist)', group: 'backup' },
+        { key: 'autoBackupDaily', label: 'Täglich automatisch sichern (beim ersten Seitenaufruf des Tages; zusätzlich nach jedem Update)', type: 'checkbox', group: 'backup' }
     ];
 
     const COMMON_DEFAULTS = {
@@ -3264,7 +3688,11 @@
         invoiceSaveAs: false,
         useLlm: true,
         attachOriginals: true,
-        reviewBeforeExport: false
+        reviewBeforeExport: false,
+        combineChatAndAd: true,
+        backupFolder: 'ek-exporter',
+        autoBackupDaily: true,
+        filenameParts: DEFAULT_FILENAME_PARTS
     };
 
     /**
@@ -3282,7 +3710,7 @@
         const scriptLabel = `${config.scriptName} v${config.scriptVersion} (Tampermonkey, Bibliotheken v${VERSION})`;
         const localFieldDefs = LOCAL_FIELDS.filter((f) => !f.cap || caps[f.cap]).map((f) => ({ ...f, ...((config.fieldOverrides || {})[f.key] || {}) }));
         const disabledFields = (values) => new Set(config.fieldRules ? config.fieldRules(values) : []);
-        // Angaben, deren Fehlen gemeldet wird (Warnung nach dem Export, oranger ⚙️-Knopf)
+        // Angaben, deren Fehlen gemeldet wird (Warnung nach dem Export, oranger „📝 Prüfen“-Knopf)
         const missingFieldLabels = (meta) => {
             const off = disabledFields(meta);
             return localFieldDefs.filter((f) => ['adType', 'category', 'createdAt', 'sellerType', 'sellerActiveSince', 'listedPrice'].includes(f.key) && !off.has(f.key) && isNa(meta[f.key])).map((f) => f.label);
@@ -3292,6 +3720,9 @@
 
         injectStyles(config.colors);
         void Theme.prepareFonts(); // PDF-Schrift früh zum Messen laden (Rechnung/Bericht nutzen sie dann ebenfalls)
+        // eigene PDF-Beschriftungen und -Farben aus den Einstellungen (Rückmeldung 20.12.2026); vor jedem PDF neu, falls ein anderer Tab sie geändert hat
+        const pdfLabels = () => ({ ...(config.labels || {}), ...Object.fromEntries(Object.entries(store.get().pdfLabels || {}).filter(([, v]) => cleanText(v))) });
+        const applyColors = () => { if (Theme.applyColors) Theme.applyColors(config.platform, store.get().pdfColors || {}); };
 
         function finalizeMeta(meta) {
             const m = { ...meta };
@@ -3324,32 +3755,147 @@
             return { meta: finalizeMeta(meta), raw: meta, attributes, description, overrides };
         }
 
-        /** Einstellungsseite (Zahnrad in der Kopfzeile bzw. Tampermonkey-Menü): alle globalen Angaben, gruppiert. */
+        /**
+         * Einstellungsseite (Zahnrad in der Kopfzeile bzw. Tampermonkey-Menü): Seitennavigation links („Alle“ + je Gruppe), u. a.
+         * Dateinamen-Baukasten, Feldnamen/Gruppen, PDF-Farben und Versandkosten-Tabelle (Rückmeldung 20.12.2026).
+         */
         async function openGlobalSettings() {
             const settings = store.get();
+            const carriers = await getShippingRates();
+            const carriersBefore = JSON.stringify(carriers);
+            const custom = {
+                filenames: [{ key: 'filenameParts', type: 'custom', label: 'Bausteine des Dateinamens (ziehen oder ◀ ▶ zum Anordnen, ✕ entfernt, Klick auf einen freien Baustein fügt ihn an)', render: (box) => filenameBuilder(box, settings.filenameParts) }],
+                fields: [{ key: '__layout', type: 'custom', label: 'Namen und Gruppen der Felder (leer = Standard)', render: (box) => fieldLayoutEditor(box, settings) }],
+                colors: [{ key: '__colors', type: 'custom', label: `PDF-Farben ${config.platformLabel} (Chat-PDF, Artikeldetails, Belege, Berichte)`, render: (box) => colorEditor(box, settings.pdfColors) }],
+                rates: [{ key: '__rates', type: 'custom', label: '', render: (box) => { const inner = document.createElement('div'); box.appendChild(inner); return renderRatesEditor(inner, carriers); } }]
+            };
             const sections = SETTINGS_GROUPS.map(([group, title]) => ({
                 title,
-                fields: globalFieldDefs.filter((f) => (f.group || 'export') === group).map((f) => ({ ...f, value: settings[f.key] }))
+                fields: [...globalFieldDefs.filter((f) => (f.group || 'export') === group).map((f) => ({ ...f, value: settings[f.key] })), ...(custom[group] || [])]
             })).filter((s) => s.fields.length);
             const answer = await openForm({
                 title: `⚙️ Einstellungen – ${config.scriptName}`,
                 hint: 'Gilt für alle Konversationen und Belege dieses Skripts. Felder einzelner Konversationen stehen im Dialog „📝 Prüfen“.',
                 sections,
                 wide: true,
+                nav: true,
                 footerNote: `v${config.scriptVersion} · Bibliotheken v${VERSION}`,
-                buttons: [{ label: 'Abbrechen', value: null }, { label: '🚚 Versandkosten-Tabelle', value: 'rates' }, { label: 'Speichern', value: 'save', primary: true }]
+                buttons: [{ label: 'Abbrechen', value: null }, { label: 'Speichern', value: 'save', primary: true }]
             });
             if (!answer) return null;
+            const v = answer.values;
             const next = { ...settings };
-            for (const f of globalFieldDefs) if (answer.values[f.key] !== undefined) next[f.key] = answer.values[f.key];
+            for (const f of globalFieldDefs) if (v[f.key] !== undefined) next[f.key] = v[f.key];
+            next.filenameParts = v.filenameParts;
+            Object.assign(next, v.__layout);
+            next.pdfColors = v.__colors;
             store.set(next);
-            if (answer.button === 'rates') await openShippingRatesEditor();
+            const rates = v.__rates;
+            if (JSON.stringify(rates) !== carriersBefore) await saveShippingRates(rates);
+            applyColors();
             toast('💾 Einstellungen gespeichert.', { type: 'success', timeoutMs: 3000 });
             // Eingestellte KI-Modelle installiert? Sonst konkreter Hinweis (z. B. „ollama pull qwen3-vl:8b“)
             void checkOllamaModels(next).then((errors) => {
                 if (errors.length) toast('⚠️ Lokale KI (Ollama) nicht vollständig nutzbar', { type: 'warn', sticky: true, list: errors });
             });
             return next;
+        }
+
+        /** Tabelle „Felder & Gruppen“: Name im Prüfen-Dialog, Name im PDF und Gruppe je Feld, Gruppennamen. Liefert { get } -> Einstellungswerte. */
+        function fieldLayoutEditor(box, settings) {
+            const pdfDefaults = { ...Theme._.META_LABELS, ...(config.labels || {}) };
+            const groupInputs = new Map();
+            const titles = document.createElement('div');
+            titles.className = `${UI_PREFIX}-grid`;
+            for (const [g, t] of FIELD_GROUPS) {
+                const lab = document.createElement('label');
+                lab.className = `${UI_PREFIX}-field`;
+                const input = document.createElement('input');
+                input.value = (settings.groupTitles || {})[g] || '';
+                input.placeholder = t;
+                input.setAttribute('aria-label', `Gruppenname ${t}`);
+                lab.append(document.createTextNode(`Gruppe „${t}“`), input);
+                titles.appendChild(lab);
+                groupInputs.set(g, input);
+            }
+            const table = document.createElement('table');
+            table.className = `${UI_PREFIX}-rates-table`;
+            table.innerHTML = '<thead><tr><th>Feld</th><th>Name im Prüfen-Dialog</th><th>Name im PDF</th><th>Gruppe</th></tr></thead>';
+            const body = document.createElement('tbody');
+            const rows = [];
+            const input = (value, placeholder, aria) => {
+                const el = document.createElement('input');
+                el.value = value || '';
+                el.placeholder = placeholder;
+                el.setAttribute('aria-label', aria);
+                return el;
+            };
+            for (const f of [...localFieldDefs, ...EXTRA_FIELD_DEFS]) {
+                const tr = document.createElement('tr');
+                const pdfKey = PDF_LABEL_KEYS[f.key];
+                const name = input((settings.fieldLabels || {})[f.key], f.label, `Name im Prüfen-Dialog: ${f.label}`);
+                const pdf = pdfKey ? input((settings.pdfLabels || {})[pdfKey], pdfDefaults[pdfKey], `Name im PDF: ${pdfDefaults[pdfKey]}`) : null;
+                const group = document.createElement('select');
+                group.setAttribute('aria-label', `Gruppe: ${f.label}`);
+                for (const [g, t] of FIELD_GROUPS) group.add(new Option(t, g));
+                group.value = layoutField(f, settings).group;
+                const cells = [document.createTextNode(f.label), name, pdf || document.createTextNode('–'), group];
+                cells.forEach((c) => { const td = document.createElement('td'); td.appendChild(c); tr.appendChild(td); });
+                body.appendChild(tr);
+                rows.push({ f, name, pdf, pdfKey, group });
+            }
+            for (const key of PDF_ONLY_LABELS) {
+                const tr = document.createElement('tr');
+                const pdf = input((settings.pdfLabels || {})[key], pdfDefaults[key], `Name im PDF: ${pdfDefaults[key]}`);
+                [document.createTextNode(`${pdfDefaults[key]} (nur PDF)`), document.createTextNode('–'), pdf, document.createTextNode('')].forEach((c) => { const td = document.createElement('td'); td.appendChild(c); tr.appendChild(td); });
+                body.appendChild(tr);
+                rows.push({ pdf, pdfKey: key });
+            }
+            table.appendChild(body);
+            box.append(titles, table);
+            return {
+                get: () => {
+                    const fieldLabels = {};
+                    const fieldGroups = {};
+                    const pdfLabels = {};
+                    for (const r of rows) {
+                        if (r.name && cleanText(r.name.value)) fieldLabels[r.f.key] = cleanText(r.name.value);
+                        if (r.group && r.group.value !== (LEGACY_GROUPS[r.f.group] || r.f.group)) fieldGroups[r.f.key] = r.group.value;
+                        if (r.pdf && cleanText(r.pdf.value)) pdfLabels[r.pdfKey] = cleanText(r.pdf.value);
+                    }
+                    const groupTitles = Object.fromEntries([...groupInputs].map(([g, el]) => [g, cleanText(el.value)]).filter(([, t]) => t));
+                    return { fieldLabels, fieldGroups, groupTitles, pdfLabels };
+                }
+            };
+        }
+
+        /** Farbwähler je Bereich des PDFs; gespeichert werden nur Abweichungen vom Standard. */
+        function colorEditor(box, saved = {}) {
+            const defaults = Theme.colorDefaults ? Theme.colorDefaults(config.platform) : {};
+            const grid = document.createElement('div');
+            grid.className = `${UI_PREFIX}-grid`;
+            const pickers = new Map();
+            for (const [key, label] of Theme.COLOR_FIELDS || []) {
+                const lab = document.createElement('label');
+                lab.className = `${UI_PREFIX}-field`;
+                const input = document.createElement('input');
+                input.type = 'color';
+                input.value = (saved || {})[key] || defaults[key] || '#ffffff';
+                input.setAttribute('aria-label', label);
+                // ohne Standardfarbe (z. B. kein Blasenrahmen) zählt nur eine echte Auswahl
+                if ((saved || {})[key]) input.dataset.touched = '1';
+                input.addEventListener('input', () => { input.dataset.touched = '1'; });
+                lab.append(document.createTextNode(label), input);
+                grid.appendChild(lab);
+                pickers.set(key, input);
+            }
+            const reset = document.createElement('button');
+            reset.type = 'button';
+            reset.className = `${UI_PREFIX}-btn ${UI_PREFIX}-btn--ghost`;
+            reset.textContent = '↩️ Standardfarben';
+            reset.addEventListener('click', () => pickers.forEach((input, key) => { input.value = defaults[key] || '#ffffff'; delete input.dataset.touched; }));
+            box.append(grid, reset);
+            return { get: () => Object.fromEntries([...pickers].filter(([, el]) => el.dataset.touched).map(([k, el]) => [k, el.value.toLowerCase()]).filter(([k, v]) => v !== String(defaults[k] || '').toLowerCase())) };
         }
 
         /** „Konversation zurücksetzen“: Auswahl, welche manuellen Werte bleiben (Rückmeldung 18.12.2026). null = Abbruch. */
@@ -3378,26 +3924,22 @@
             // früher im Dialog „Beträge & Erwerb“ überschriebene Beträge stehen jetzt in den Konversationsfeldern
             const clean = { ...order, overrides: { ...(order.overrides || {}) } };
             for (const k of LEGACY_AMOUNT_KEYS) delete clean.overrides[k];
-            const next = applyOrderEdits(clean, orderValues);
-            if (orderValues.shippingProduct) next.shippingActual = { ...JSON.parse(orderValues.shippingProduct), source: 'manual' };
+            // ohne Dialog (Beleg direkt): nur aus den Konversationsfeldern aktualisieren, Beleg-Angaben der Bestellung bleiben
+            const next = orderValues ? applyOrderEdits(clean, orderValues) : clean;
+            if (orderValues && orderValues.shippingProduct) next.shippingActual = { ...JSON.parse(orderValues.shippingProduct), source: 'manual' };
             await dbPut('orders', next);
             return next;
         }
 
-        /**
-         * Prüfen-Dialog: alle Felder dieser Konversation in Gruppen (Artikel, Personen, Chat, Preis/Transaktion, Dokument, Sonstiges);
-         * bei Kleinanzeigen zusätzlich Beleg-Angaben (Versandkosten, Erwerb, Fotos). mode: 'save' | 'export' | 'invoice'.
-         */
-        async function openEditor({ extraction, record, mode, allowReload = false }) {
-            if (!extraction) {
-                await openGlobalSettings();
-                return null;
-            }
+        /** Werte einer Konversation wie im Prüfen-Dialog: ausgelesen, manuell geändert und Beleg-Angaben der gespeicherten Bestellung. */
+        async function editorState(extraction, record) {
             const settings = store.get();
             const merged = mergeRecord(extraction, record);
             const money = (key, value) => (config.platform === 'kleinanzeigen' && MONEY_FIELDS.has(key) ? moneyFieldValue(value) : value ?? '');
             const extractedVals = { ...extraction.meta, attributesText: attributesToText(extraction.attributes), description: extraction.description || '' };
             const current = { ...merged.raw, adUrl: merged.meta.adUrl, attributesText: attributesToText(merged.attributes), description: merged.description };
+            // leere Stückzahl = 1 (Rückmeldung 20.12.2026)
+            for (const vals of [current, extractedVals]) if (!String(vals.quantity ?? '').trim() || isNa(vals.quantity)) vals.quantity = '1';
             const orderCapable = Boolean(config.adapter.orderFromMeta) && /^\d+$/.test(String(merged.meta.adId || ''));
             let order = orderCapable ? await dbGet('orders', String(merged.meta.adId)) : null;
             if (orderCapable && !order) order = await Promise.resolve(config.adapter.orderFromMeta(merged.meta, record, settings)).catch(() => null);
@@ -3414,8 +3956,27 @@
                 const autoFee = buyerOrder ? computePurchaseAmounts({ ...order, overrides: {} }).fees : (order.fees && order.fees.transactionFee) || 0;
                 if (ov[feeKey] !== undefined && ov[feeKey] !== null && !(merged.overrides || {}).transactionFee) current.transactionFee = eurInput(Math.max(0, ov[feeKey] - (autoFee || 0)));
             }
+            const shippingActual = order && order.role !== 'BUYER' ? eurInput(computeOrderAmounts(order).shippingActual) : '';
+            return { settings, merged, money, extractedVals, current, orderCapable, order, invoiceValues: { ...current, shippingActual } };
+        }
+
+        /**
+         * Prüfen-Dialog: alle Felder dieser Konversation in Gruppen (1. Artikel … 6. Sonstiges, Gruppe/Name je Feld einstellbar);
+         * bei Kleinanzeigen zusätzlich Beleg-Angaben (Versandkosten, Erwerb, Fotos). mode: 'save' | 'export' | 'invoice'.
+         * Rückgabe { action: 'save'|'reset'|'reload'|'export'|'invoice'|'both'|'article', record, orderError } bzw. null.
+         */
+        async function openEditor({ extraction, record, mode, allowReload = false }) {
+            if (!extraction) {
+                await openGlobalSettings();
+                return null;
+            }
+            const { settings, merged, money, extractedVals, current, orderCapable, order } = await editorState(extraction, record);
             const categories = config.adapter.loadCategories ? await config.adapter.loadCategories().catch(() => []) : [];
-            const extra = { article: [], people: [], chat: [], money: [], document: [], other: [] };
+            const adId = /^\d+$/.test(String(merged.meta.adId || '')) ? String(merged.meta.adId) : '';
+            // Bilder, die ins PDF bzw. auf den Beleg kommen (gesicherte Anzeigenbilder); das erste ist das Piktogramm des Belegs
+            const storedImages = config.adapter.storedAdImages && adId ? await config.adapter.storedAdImages(adId).catch(() => []) : extraction.adImages || [];
+            const extra = [];
+            const orderExtra = [];
             if (order) {
                 const purchase = order.role === 'BUYER';
                 const cur = orderEditValues(order);
@@ -3429,15 +3990,16 @@
                     }
                 }
                 const reasons = [...new Set((await dbGetAll('orders')).map((o) => cleanText(o.acquisition && o.acquisition.reason)).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'de'));
-                extra.money.push(
-                    { key: 'shippingProduct', label: `Versandtarif zum ${dateDe(date)} (setzt „Versandkosten“)`, type: 'select', options, value: '', wide: true },
-                    { key: 'shippingActual', label: 'Versandkosten (tatsächlich bezahlt)', value: purchase ? '' : cur.shippingActual, original: purchase ? '' : eurInput(computeOrderAmounts({ ...order, overrides: {} }).shippingActual) }
+                orderExtra.push(
+                    { key: 'shippingProduct', group: 'deal', label: `Versandtarif zum ${dateDe(date)} (setzt „Versandkosten“ und „Versandunternehmen“)`, type: 'select', options, value: '', wide: true },
+                    { key: 'shippingActual', group: 'deal', label: 'Versandkosten (tatsächlich bezahlt)', value: purchase ? '' : cur.shippingActual, original: purchase ? '' : eurInput(computeOrderAmounts({ ...order, overrides: {} }).shippingActual) }
                 );
                 const acq = purchase ? orderEditValues({ ...order, role: 'SELLER' }) : cur;
-                extra.other.push(
-                    ...ACQUISITION_FIELDS.map((f) => ({ ...f, value: acq[f.key], ...(f.key === 'saleReason' ? { suggestions: reasons } : {}) })),
+                orderExtra.push(
+                    ...ACQUISITION_FIELDS.map((f) => ({ ...f, group: 'other', value: acq[f.key], ...(f.key === 'saleReason' ? { suggestions: reasons } : {}) })),
                     {
                         key: 'receiptPhoto',
+                        group: 'document',
                         label: '📷 Versandnachweis: Foto von Paket/Brief (Absender wird ausgelesen)',
                         type: 'image',
                         value: order.receiptPhoto || null,
@@ -3454,44 +4016,49 @@
                             }
                         }
                     },
-                    { key: 'itemImage', label: '🖼️ Eigenes Artikelbild für den Beleg (nur nötig, wenn kein Anzeigenbild vorhanden ist)', type: 'image', value: order.itemImage || null }
+                    { key: 'itemImage', group: 'other', label: '🖼️ Eigenes Artikelbild für den Beleg (statt des Hauptbilds der Anzeige)', type: 'image', value: order.itemImage || null }
                 );
             }
-            if (config.adapter.replaceAdImages && /^\d+$/.test(String(merged.meta.adId || ''))) {
-                extra.article.push({ key: 'adImagesReplace', label: '🖼️ Anzeigenbilder ersetzen (z. B. wenn die gesicherten Bilder schwarz sind)', type: 'images', value: [], hint: extraction.adImageNote || 'Leer lassen = gesicherte bzw. abrufbare Anzeigenbilder verwenden.' });
+            if (config.adapter.replaceAdImages && adId) {
+                extra.push({ key: 'adImagesReplace', group: 'article', label: '🖼️ Bilder im PDF – Anzeigenbilder ersetzen (z. B. wenn die gesicherten Bilder schwarz sind)', type: 'images', value: [], current: storedImages, hint: extraction.adImageNote || 'Leer lassen = gesicherte bzw. abrufbare Anzeigenbilder verwenden.' });
+            }
+            const chatRecord = !/:article:/.test(String(extraction.key || ''));
+            if (chatRecord) {
+                // Chat und Anzeige in einem PDF: global (Einstellungen) oder je Konversation (wird immer gespeichert; Rückmeldung 20.12.2026)
+                extra.push({ key: 'adPageMode', group: 'chat', label: 'Anzeige im Chat-PDF', type: 'select', value: (record && record.adPageMode) || '', options: [['', `wie in den Einstellungen (${settings.combineChatAndAd === false ? 'nur Chat' : 'Chat + Anzeige'})`], ['combined', 'Chat + Anzeige in einem PDF'], ['separate', 'nur Chat (Artikeldetails per eigenem Knopf)']] });
             }
             // Nachrichtenliste: frisch eingelesen oder (schnelles „📝 Prüfen“) die mit dem letzten Export gespeicherte Kurzliste
             const msgItems = Array.isArray(extraction.messages) ? messageIndexOf(extraction.messages) : extraction.messageIndex || [];
             if (msgItems.length) {
                 const cut = String((record && record.messageCutoff) || '');
-                extra.chat.push(
-                    { key: 'messageCutoff', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle; gilt als Exportdatum)', type: 'date', value: dateDe(cut.slice(0, 10)) },
-                    { key: 'messageCutoffTime', label: 'Uhrzeit (HH:MM, leer = 23:59)', value: cut.slice(11, 16), placeholder: 'HH:MM' },
+                extra.push(
+                    { key: 'messageCutoff', group: 'chat', label: 'Nachrichten nur bis einschließlich (TT.MM.JJJJ, leer = alle)', type: 'date', value: dateDe(cut.slice(0, 10)) },
+                    { key: 'messageCutoffTime', group: 'chat', label: 'Uhrzeit (HH:MM, leer = 23:59)', value: cut.slice(11, 16), placeholder: 'HH:MM' },
                     {
                         key: 'hiddenMessages',
-                        label: 'Nachrichten im Export (Haken entfernen = ausblenden)',
+                        group: 'chat',
+                        label: 'Nachrichten im Export (Haken entfernen = ausblenden; Zeitpunkt der letzten Nachricht gilt dann als „Erstellt am“)',
                         type: 'messages',
                         value: (record && record.hiddenMessages) || [],
                         messages: msgItems
                     }
                 );
             }
-            const orderKeys = new Set(Object.values(extra).flat().map((f) => f.key));
-            const sections = FIELD_GROUPS.map(([group, title]) => ({
-                title,
-                fields: [
-                    ...localFieldDefs.filter((f) => (f.group || 'other') === group).map((f) => ({
-                        ...f,
-                        ...(f.type === 'category' ? { categories } : {}),
-                        // Zahlungsarten aus den Einstellungen (Rückmeldung 18.12.2026)
-                        ...(f.key === 'paymentMethod' && Array.isArray(settings.paymentMethods) && settings.paymentMethods.length ? { options: [['n/a', 'n/a'], ...settings.paymentMethods.map((p) => [p.name, p.name])] } : {}),
-                        value: money(f.key, current[f.key]),
-                        original: f.type === 'readonly' ? undefined : money(f.key, extractedVals[f.key]),
-                        missing: f.type !== 'readonly' && isNa(current[f.key])
-                    })),
-                    ...extra[group]
-                ]
-            })).filter((s) => s.fields.length);
+            const orderKeys = new Set(orderExtra.map((f) => f.key));
+            const fields = [
+                ...localFieldDefs.map((f) => ({
+                    ...f,
+                    ...(f.type === 'category' ? { categories } : {}),
+                    // Zahlungsarten aus den Einstellungen (Rückmeldung 18.12.2026)
+                    ...(f.key === 'paymentMethod' && Array.isArray(settings.paymentMethods) && settings.paymentMethods.length ? { options: [['n/a', 'n/a'], ...settings.paymentMethods.map((p) => [p.name, p.name])] } : {}),
+                    value: money(f.key, current[f.key]),
+                    original: f.type === 'readonly' ? undefined : money(f.key, extractedVals[f.key]),
+                    missing: f.type !== 'readonly' && isNa(current[f.key])
+                })),
+                ...extra,
+                ...orderExtra
+            ].map((f) => layoutField(f, settings));
+            const sections = groupTitlesOf(settings).map(([group, title]) => ({ title, fields: fields.filter((f) => f.group === group) })).filter((s) => s.fields.length);
             const ctx = {
                 settings,
                 roleAuto: isKnown(extraction.meta.role) && (merged.overrides || {}).role === undefined,
@@ -3501,12 +4068,14 @@
             // schnelles „📝 Prüfen“ zeigt gespeicherte Werte; „↻ Neu einlesen“ speichert und liest die Seite neu ein (4.9.1)
             if (allowReload) buttons.push({ label: '↻ Neu einlesen', value: 'reload' });
             buttons.push({ label: 'Speichern', value: 'save', primary: mode === 'save' });
-            if (mode === 'export') buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: true });
-            if (mode === 'invoice') buttons.push({ label: 'Speichern & Beleg erstellen', value: 'invoice', primary: true });
+            // Chat-PDF, Beleg, beides oder Artikeldetails direkt aus dem Dialog (Rückmeldung 20.12.2026)
+            buttons.push({ label: 'Speichern & PDF erstellen', value: 'export', primary: mode === 'export' });
+            if (orderCapable && chatRecord) buttons.push({ label: 'Speichern & Beleg erstellen', value: 'invoice', primary: mode === 'invoice' }, { label: 'Speichern & PDF + Beleg', value: 'both' });
+            if (chatRecord && caps.articleFromChat) buttons.push({ label: 'Speichern & Artikeldetails', value: 'article' });
             const status = cleanText(merged.meta.adStatus || '');
             const answer = await openForm({
                 title: `📝 Felder prüfen – ${config.platformLabel}`,
-                hint: 'Orange = manuell geändert (gilt auch für künftige Exporte), rot = fehlt (n/a), grau = automatisch bzw. nicht nötig – Klick schaltet frei.',
+                hint: 'Orange = manuell geändert (gilt auch für künftige Exporte), rot = fehlt bzw. für den Beleg nötig, grau = automatisch bzw. nicht nötig – Klick schaltet frei.',
                 stickyTitle: `${status && !isNa(status) ? `${status} - ` : ''}${merged.meta.adTitle || ''}`,
                 footerNote: `v${config.scriptVersion} · Bibliotheken v${VERSION}`,
                 sections,
@@ -3516,19 +4085,32 @@
                     // eigene Angaben (Käufer- bzw. Verkäuferseite) kommen aus den Einstellungen und werden nicht doppelt abgefragt
                     const own = values.role === 'SELLER' ? 'SELLER' : 'BUYER';
                     const hidden = new Set([...(list.hidden || []), ...localFieldDefs.filter((f) => f.side === own).map((f) => f.key)]);
+                    // Rücksendedaten erst mit Rücksende-Sendungsnummer (Rückmeldung 20.12.2026)
+                    if (!String(values.returnTrackingId || '').trim()) hidden.add('returnShippedDate').add('returnDeliveredDate');
                     const result = [...list];
-                    result.reasons = list.reasons || {};
+                    result.reasons = { ...(list.reasons || {}) };
+                    // eigenes Artikelbild nur ohne Anzeigenbilder nötig: sonst grau, Klick schaltet frei
+                    if (storedImages.length && !values.itemImage) {
+                        result.push('itemImage');
+                        result.reasons.itemImage = 'Anzeigenbilder vorhanden – das Hauptbild (1. Artikel) steht auf dem Beleg';
+                    }
                     result.hidden = hidden;
+                    result.labels = list.labels || {};
+                    result.missing = orderCapable ? invoiceMissing(values, { settings }) : [];
                     return result;
                 },
                 compute: (values, source, isAuto) => {
                     const out = config.formCompute ? config.formCompute(values, source, { ...store.get(), ...values }, isAuto) || {} : {};
                     if (Object.prototype.hasOwnProperty.call(values, 'messageCutoff')) out['hiddenMessages:cutoff'] = cutoffFrom(values) || '';
+                    // Versandtarif gewählt -> Versandunternehmen übernehmen, solange es leer ist oder selbst übernommen wurde
+                    if (source === 'shippingProduct' && values.shippingProduct && (!String(values.trackingCarrier || '').trim() || isAuto('trackingCarrier'))) {
+                        try { out.trackingCarrier = JSON.parse(values.shippingProduct).carrier || ''; } catch { /* kein Tarif */ }
+                    }
                     return out;
                 },
                 validate: (button, values) => {
                     if (button === null || button === 'reset') return;
-                    if (cutoffFrom(values) === null) throw new Error('Stichtag ungültig: Datum TT.MM.JJJJ, Uhrzeit HH:MM (Uhrzeit nur mit Datum).');
+                    if (cutoffFrom(values) === null) throw fieldError('messageCutoff', 'Stichtag ungültig: Datum TT.MM.JJJJ, Uhrzeit HH:MM (Uhrzeit nur mit Datum).');
                     if (!order) return;
                     applyOrderEdits(order, Object.fromEntries([...orderKeys].filter((k) => k in values).map((k) => [k, values[k]])));
                 }
@@ -3557,6 +4139,7 @@
                 overrides,
                 hiddenMessages: answer.button === 'reset' ? (keepMessages ? (record && record.hiddenMessages) || [] : []) : answer.values.hiddenMessages || (record && record.hiddenMessages) || [],
                 messageCutoff: answer.button === 'reset' ? (keepMessages ? (record && record.messageCutoff) || '' : '') : answer.values.messageCutoff !== undefined ? cutoffFrom(answer.values) || '' : (record && record.messageCutoff) || '',
+                adPageMode: answer.values.adPageMode !== undefined && answer.button !== 'reset' ? answer.values.adPageMode : (record && record.adPageMode) || '',
                 // frisch eingelesen: Stand merken, damit „📝 Prüfen“ beim nächsten Mal sofort öffnet
                 ...(Array.isArray(extraction.messages) ? {
                     extracted: extraction.meta,
@@ -3571,13 +4154,13 @@
             if (answer.button !== 'reset') {
                 const metaNext = mergeRecord(extraction, nextRecord).meta;
                 if (answer.values.adImagesReplace && answer.values.adImagesReplace.length) await config.adapter.replaceAdImages(String(metaNext.adId), answer.values.adImagesReplace);
-                if (order || (mode === 'invoice' && orderCapable)) {
-                    const orderValues = Object.fromEntries([...orderKeys].filter((k) => k in answer.values && !['adImagesReplace', 'hiddenMessages', 'messageCutoff', 'messageCutoffTime'].includes(k)).map((k) => [k, answer.values[k]]));
+                if (order || (['invoice', 'both'].includes(answer.button) && orderCapable)) {
+                    const orderValues = Object.fromEntries([...orderKeys].filter((k) => k in answer.values).map((k) => [k, answer.values[k]]));
                     try {
                         await saveConversationOrder(metaNext, nextRecord, orderValues);
                     } catch (err) {
                         orderError = err.message || String(err);
-                        if (mode === 'invoice' || Object.values(orderValues).some((v) => v && (typeof v !== 'string' || v.trim()))) toast(`⚠️ Beleg-Angaben nicht gespeichert: ${orderError}`, { type: 'warn', sticky: true });
+                        if (['invoice', 'both'].includes(answer.button) || Object.values(orderValues).some((v) => v && (typeof v !== 'string' || v.trim()))) toast(`⚠️ Beleg-Angaben nicht gespeichert: ${orderError}`, { type: 'warn', sticky: true });
                     }
                 }
             }
@@ -3608,26 +4191,47 @@
             messageIndex: record.messageIndex || []
         });
 
-        async function run({ review = false, articleOnly = false, reload = false } = {}) {
+        /** Aktion aus dem Prüfen-Dialog ausführen (Chat-PDF, Beleg, beides, Artikeldetails); 'save'/'reset' tun nichts weiter. */
+        async function afterEdit(action, { articleKey = false } = {}) {
+            if (action === 'export') return run({ articleOnly: articleKey, skipReview: true });
+            if (action === 'article') return run({ articleOnly: true, skipReview: true });
+            if (action === 'invoice') return createConversationInvoice({ direct: true });
+            if (action === 'both') {
+                await run({ skipReview: true });
+                return createConversationInvoice({ direct: true });
+            }
+            return undefined;
+        }
+        const editThenAct = (args) => openEditor(args).then((edited) => (edited ? afterEdit(edited.action, { articleKey: /:article:/.test(String(args.extraction && args.extraction.key)) }) : undefined));
+
+        async function run({ review = false, articleOnly = false, reload = false, skipReview = false } = {}) {
             if (busy) return;
             busy = true;
             let progress = null;
+            // Folgeaktion aus dem Dialog (Beleg, Artikeldetails) erst nach diesem Lauf starten
+            let followUp = null;
             try {
                 const settings = store.get();
                 // 📝 Prüfen öffnet sofort die gespeicherten Werte; „↻ Neu einlesen“ bzw. fehlender Stand -> Seite einlesen (4.9.1)
-                let reviewed = false;
+                let reviewed = skipReview;
                 if (review && !reload && config.adapter.getRecordKey) {
                     const key = config.adapter.getRecordKey();
                     const stored = key && (!articleOnly || /:article:/.test(key)) ? await dbGet('records', key) : null;
                     if (stored && stored.extracted) {
                         const edited = await openEditor({ extraction: storedExtraction(key, stored), record: stored, mode: 'export', allowReload: true });
                         if (!edited) return;
-                        if (edited.action === 'export') reviewed = true;
-                        else if (edited.action !== 'reload') return;
+                        if (edited.action === 'export' || edited.action === 'both') reviewed = true;
+                        else if (edited.action !== 'reload') {
+                            if (edited.action === 'invoice' || edited.action === 'article') followUp = () => afterEdit(edited.action);
+                            return;
+                        }
+                        if (edited.action === 'both') followUp = () => createConversationInvoice({ direct: true });
                     }
                 }
                 progress = toast(`⏳ ${config.platformLabel}: lese Nachrichtenverlauf, Anzeige & Bilder …`, { sticky: true, id: `${UI_PREFIX}-progress` });
-                const collect = articleOnly ? config.adapter.collectArticle : config.adapter.collect;
+                // Artikeldetails: eigene Erfassung der Artikelseite, sonst (Kleinanzeigen-Chat) der Chat ohne Nachrichtenteil im PDF
+                const ownArticle = articleOnly && typeof config.adapter.collectArticle === 'function' && (!config.adapter.canCollectArticle || config.adapter.canCollectArticle());
+                const collect = ownArticle ? config.adapter.collectArticle : config.adapter.collect;
                 if (typeof collect !== 'function') throw new Error('Artikeldetails-Export ist auf dieser Seite nicht verfügbar');
                 const extraction = await collect({ settings, core: api, toast });
                 const warnings = [...(extraction.warnings || [])];
@@ -3646,7 +4250,12 @@
                 if (!reviewed && (review || settings.reviewBeforeExport)) {
                     progress.close();
                     const edited = await openEditor({ extraction, record, mode: 'export' });
-                    if (!edited || edited.action !== 'export') return;
+                    if (!edited) return;
+                    if (edited.action === 'both') followUp = () => createConversationInvoice({ direct: true });
+                    else if (edited.action !== 'export') {
+                        if (edited.action === 'invoice' || edited.action === 'article') followUp = () => afterEdit(edited.action);
+                        return;
+                    }
                     record = edited.record;
                 }
 
@@ -3656,14 +4265,19 @@
                 const cutoff = (record && record.messageCutoff) || '';
                 const shown = filterMessages(extraction.messages, extraction.chatImages, { hidden: (record && record.hiddenMessages) || [], cutoff });
                 if (shown.messages.length !== extraction.messages.length) warnings.push(`${extraction.messages.length - shown.messages.length} Nachricht(en) ausgeblendet (📝 Prüfen → 3. Chat)`);
-                // Stichtag gilt als Exportzeitpunkt („Erstellt am …“, Rückmeldung 19.12.2026)
-                const exportedDate = (!articleOnly && cutoffDate(cutoff)) || new Date();
+                // Ist nach der letzten exportierten Nachricht etwas weggelassen, gilt ein Zeitpunkt zwischen beiden als „Erstellt am …“ (Rückmeldung 22.12.2026)
+                const lastMoment = articleOnly ? null : exportMomentFor(extraction.messages, shown.messages);
+                const exportedDate = lastMoment || new Date();
+                // Chat und Anzeige in einem PDF: je Konversation festgelegt, sonst Einstellung (Standard: kombiniert)
+                const adMode = (record && record.adPageMode) || '';
+                const combined = articleOnly || (adMode ? adMode === 'combined' : settings.combineChatAndAd !== false);
                 // kurze, fortlaufende Bildnamen „Chat-1.jpg“, „Anzeige-1.jpg“ (Bildunterschrift; Anhang mit PDF-Namen davor)
                 const renumber = (list, prefix) => list.forEach((img, i) => { img.filename = `${prefix}-${i + 1}${/png/i.test(img.mimeType || '') ? '.png' : '.jpg'}`; });
                 renumber(shown.chatImages, 'Chat');
                 renumber(extraction.adImages || [], 'Anzeige');
 
                 toast('📄 Erzeuge PDF …', { sticky: true, id: `${UI_PREFIX}-progress` });
+                applyColors();
                 const model = {
                     platform: config.platform,
                     platformLabel: config.platformLabel,
@@ -3672,22 +4286,29 @@
                     meta: merged.meta,
                     attributes: merged.attributes,
                     description: merged.description,
-                    messages: shown.messages,
-                    chatImages: shown.chatImages,
-                    adImages: extraction.adImages || [],
+                    messages: articleOnly ? [] : shown.messages,
+                    chatImages: articleOnly ? [] : shown.chatImages,
+                    adImages: combined ? extraction.adImages || [] : [],
                     securityNotice: extraction.securityNotice,
                     partnerAvatar: extraction.partnerAvatar,
                     exportedAt: Theme.formatExportTimestamp(exportedDate),
-                    includeAdPage: extraction.includeAdPage !== false,
-                    labels: config.labels
+                    includeAdPage: extraction.includeAdPage !== false && combined,
+                    labels: pdfLabels()
                 };
                 model.articleOnly = articleOnly;
 
                 const txIso = toIsoDate(merged.meta.transactionDate);
-                const datePart = articleOnly ? formatDateIso() : txIso || formatDateIso();
-                const titlePart = sanitizeFilename(merged.meta.adTitle || 'Unbekannt', 90);
-                const idPart = isNa(merged.meta.adId) ? '' : ` ${sanitizeFilename(merged.meta.adId, 24)}`;
-                const filename = `${datePart} ${sanitizeFilename(config.platformLabel.replace(/\.de$/i, ''))} ${articleOnly ? 'Artikeldetails' : 'Chat'} ${titlePart}${idPart}.pdf`;
+                const meta = merged.meta;
+                const filename = buildFilename(settings.filenameParts, {
+                    date: articleOnly ? formatDateIso() : txIso || formatDateIso(),
+                    platform: config.platformLabel.replace(/\.de$/i, ''),
+                    // eBay: Bestellnummer, sonst (und bei Artikeldetails) Anzeigen-ID bzw. Artikelnummer
+                    id: !articleOnly && isKnown(meta.orderId) ? meta.orderId : meta.adId,
+                    type: articleOnly ? 'Artikeldetails' : 'Chat',
+                    title: meta.adTitle || 'Unbekannt',
+                    status: meta.adStatus,
+                    partner: String((meta.role === 'BUYER' ? meta.sellerName : meta.buyerName) || '').replace(/\s*\(.*\)\s*$/, '')
+                });
 
                 await Theme.prepareFonts();
                 let bytes = await renderPdfBytes(Theme.buildExportDocument(model));
@@ -3701,6 +4322,8 @@
 
                 const url = deliverPdf(bytes, filename, settings.deliveryMode);
 
+                // Artikeldetails aus einem Chat zählen nicht als Chat-Export (Pille „PDF“ in der Chatliste)
+                const asChat = !articleOnly || /:article:/.test(String(extraction.key));
                 await dbPut('records', {
                     ...(record || {}),
                     key: extraction.key,
@@ -3709,25 +4332,28 @@
                     extracted: extraction.meta,
                     extractedAttributes: extraction.attributes || [],
                     extractedDescription: extraction.description || '',
-                    lastFilename: filename,
-                    lastExportAt: new Date().toISOString(),
-                    messageCount: extraction.messages.length,
-                    messageIndex: messageIndexOf(extraction.messages)
+                    ...(asChat ? {
+                        lastFilename: filename,
+                        lastExportAt: new Date().toISOString(),
+                        messageCount: extraction.messages.length,
+                        messageIndex: messageIndexOf(extraction.messages)
+                    } : { lastArticleFilename: filename, lastArticleExportAt: new Date().toISOString() })
                 });
 
                 progress.close();
                 document.getElementById(`${UI_PREFIX}-progress`)?.remove();
-                if (cutoff && !articleOnly) warnings.push(`Nachrichten bis ${Theme.formatExportTimestamp(exportedDate).slice(0, 16)} – gilt als Exportdatum`);
-                if (!txIso && !articleOnly) warnings.push('Transaktionsdatum unbekannt – Dateiname nutzt das heutige Datum');
+                if (lastMoment) warnings.push(`Letzte exportierte Nachricht ${Theme.formatExportTimestamp(exportedDate).slice(0, 16)} – gilt als „Erstellt am“`);
+                if (!txIso && !articleOnly) warnings.push('„Bezahlt am“ unbekannt – Dateiname nutzt das heutige Datum');
                 const missing = missingFieldLabels(merged.meta);
                 if (missing.length) warnings.push(`Fehlende Felder (n/a): ${missing.join(', ')}`);
+                const editAction = { label: '✏️ Felder bearbeiten', onClick: () => editThenAct({ extraction, record: { ...(record || {}), overrides: merged.overrides }, mode: 'save' }) };
                 toast(`✅ ${articleOnly ? 'Artikeldetails exportiert' : 'Chat exportiert'}: ${filename}`, {
                     type: 'success',
                     sticky: true,
                     actions: [
                         { label: '📂 Im Tab öffnen', href: url },
                         { label: '💾 Erneut herunterladen', href: url, download: filename },
-                        { label: '✏️ Felder bearbeiten', onClick: () => openEditor({ extraction, record: { ...(record || {}), overrides: merged.overrides }, mode: 'save' }) }
+                        editAction
                     ]
                 });
                 if (warnings.length) {
@@ -3736,7 +4362,7 @@
                         type: 'warn',
                         sticky: true,
                         list: warnings,
-                        actions: [...hintActions, { label: '✏️ Felder bearbeiten', onClick: () => openEditor({ extraction, record: { ...(record || {}), overrides: merged.overrides }, mode: 'save' }) }]
+                        actions: [...hintActions, editAction]
                     });
                 }
             } catch (err) {
@@ -3745,6 +4371,7 @@
                 toast(`❌ Export fehlgeschlagen: ${err.message || err}`, { type: 'error', sticky: true });
             } finally {
                 busy = false;
+                if (followUp) await followUp();
             }
         }
 
@@ -3752,7 +4379,11 @@
             const key = config.adapter.getRecordKey ? config.adapter.getRecordKey() : null;
             const record = key ? await dbGet('records', key) : null;
             const extraction = record && record.extracted ? storedExtraction(key, record) : null;
-            await openEditor({ extraction, record, mode: 'save' });
+            if (!extraction) {
+                await openGlobalSettings();
+                return;
+            }
+            await editThenAct({ extraction, record, mode: 'save' });
         }
 
         async function saveCurrentArticle() {
@@ -3881,27 +4512,57 @@
                 stores: stripSecrets(stores)
             };
             const filename = `${formatDateIso()} ${sanitizeFilename(brand)} Sicherung v${config.scriptVersion}.json`;
-            deliverFile(new Blob([JSON.stringify(backup)], { type: 'application/json' }), filename, 'application/json');
-            toast(`🗄️ Sicherung erstellt${reason ? ` (${reason})` : ''}: ${filename}. Zugangsdaten und API-Token wurden ausgelassen.`, { type: 'success', sticky: Boolean(reason), timeoutMs: 5000 });
+            // Unterordner im Download-Ordner (Einstellung, Standard „ek-exporter“; Rückmeldung 20.12.2026). Direkt nach C:\ oder OneDrive kann ein Userscript nicht schreiben.
+            const folder = String(store.get().backupFolder ?? 'ek-exporter').replace(/[<>:"|?*]/g, '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+            const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
+            const where = await deliverToFolder(blob, filename, folder);
+            toast(`🗄️ Sicherung erstellt${reason ? ` (${reason})` : ''}: ${where}. Zugangsdaten und API-Token wurden ausgelassen.`, { type: 'success', sticky: Boolean(reason), timeoutMs: 5000 });
+        }
+
+        /** Datei nach Downloads/<Ordner>/ (Tampermonkey GM_download, Download-Modus „Browser-API“); ohne GM_download bzw. bei Fehler normaler Download. */
+        function deliverToFolder(blob, filename, folder) {
+            const plain = () => { deliverFile(blob, filename, blob.type); return filename; };
+            if (!folder || typeof GM_download !== 'function') return Promise.resolve(plain());
+            return new Promise((resolve) => {
+                const url = URL.createObjectURL(blob);
+                const done = (value) => { setTimeout(() => URL.revokeObjectURL(url), 60000); resolve(value); };
+                GM_download({
+                    url,
+                    name: `${folder}/${filename}`,
+                    saveAs: false,
+                    onload: () => done(`Downloads/${folder}/${filename}`),
+                    onerror: (err) => {
+                        toast(`⚠️ Unterordner „${folder}“ nicht möglich (${(err && (err.error || err.details)) || 'unbekannt'}) – normal heruntergeladen. Tampermonkey: Download-Modus „Browser-API“, .json in der Whitelist.`, { type: 'warn', sticky: true });
+                        done(plain());
+                    }
+                });
+            });
         }
 
         /**
-         * Einmal je Versionswechsel automatisch eine Sicherungsdatei (Tampermonkey-Speicher ist je Skript gemeinsam → einmal je Version, nicht je Tab).
-         * Ohne bisherige Versionsmarke (vor 4.7.1 oder Erstinstallation) nur, wenn schon Daten vorhanden sind.
+         * Automatische Sicherung: einmal je Versionswechsel und (Einstellung, Standard an) einmal täglich beim ersten Seitenaufruf
+         * (Rückmeldung 20.12.2026). Tampermonkey-Speicher ist je Skript gemeinsam → nicht je Tab. Ohne Daten keine Datei.
          */
         async function autoBackupOnUpdate() {
             if (!hasGm() || window.top !== window.self) return;
             const key = 'mpe:backup:lastVersion';
+            const dayKey = 'mpe:backup:lastDay';
             const last = GM_getValue(key, '');
-            if (last === config.scriptVersion) return;
+            const lastDay = GM_getValue(dayKey, '');
+            const today = formatDateIso();
+            const updated = last !== config.scriptVersion;
+            if (!updated && (store.get().autoBackupDaily === false || lastDay === today)) return;
             const hasData = typeof GM_listValues === 'function' && GM_listValues().some((k) => /^mpe:(orders|records|articles):/.test(k));
             GM_setValue(key, config.scriptVersion);
+            GM_setValue(dayKey, today);
             if (!hasData) return;
             try {
-                await exportBackup({ reason: last ? `automatisch nach Update von v${last}` : 'automatisch nach Update' });
+                await exportBackup({ reason: updated ? (last ? `automatisch nach Update von v${last}` : 'automatisch nach Update') : 'tägliche Sicherung' });
             } catch (err) {
-                GM_setValue(key, last); // beim nächsten Seitenaufruf erneut versuchen
-                toast(`⚠️ Automatische Sicherung nach dem Update fehlgeschlagen: ${err.message || err} – bitte über 🗄️ manuell sichern.`, { type: 'error', sticky: true });
+                // beim nächsten Seitenaufruf erneut versuchen
+                GM_setValue(key, last);
+                GM_setValue(dayKey, lastDay);
+                toast(`⚠️ Automatische Sicherung ${updated ? 'nach dem Update' : '(täglich)'} fehlgeschlagen: ${err.message || err} – bitte über 🗄️ manuell sichern.`, { type: 'error', sticky: true });
             }
         }
 
@@ -4057,7 +4718,7 @@
             title.textContent = 'Sicherung';
             const hint = document.createElement('p');
             hint.className = `${UI_PREFIX}-hint`;
-            hint.textContent = 'Export enthält Artikeldaten, Originalbilder, Bestellungen (inkl. erstellter Rechnungen und manueller Werte), Chat-Exporte, gesicherte Anzeigen und Einstellungen. Zugangsdaten und API-Token werden ausgelassen. Nach jedem Update entsteht automatisch eine Sicherung.';
+            hint.textContent = `Export enthält Artikeldaten, Originalbilder, Bestellungen (inkl. erstellter Rechnungen und manueller Werte), Chat-Exporte, gesicherte Anzeigen samt Bildern und Einstellungen. Zugangsdaten und API-Token werden ausgelassen. Nach jedem Update und ${store.get().autoBackupDaily === false ? '' : 'einmal täglich '}entsteht automatisch eine Sicherung in Downloads/${store.get().backupFolder ?? 'ek-exporter'} (Einstellungen → Sicherung).`;
             const buttons = document.createElement('div');
             buttons.className = `${UI_PREFIX}-buttons`;
             const close = () => overlay.remove();
@@ -4173,17 +4834,26 @@
                     it.imageDataUrl = images[n] ? images[n].dataUrl : owner.itemImage && owner.itemImage.dataUrl ? owner.itemImage.dataUrl : backup || '';
                     it.placeholder = !it.imageDataUrl;
                 }
+                applyColors();
                 let bytes = await renderPdfBytes(Theme.buildInvoiceDocument(model));
                 const effective = effectivePurchaseOrder(order);
-                const title = sanitizeFilename((effective.items && effective.items[0] && effective.items[0].title) || '', 160);
+                const firstTitle = (effective.items && effective.items[0] && effective.items[0].title) || '';
                 // Rechnungsdatum = Zahldatum (wie im Dokument)
                 const documentLabel = model.documentLabel;
-                const filename = `${effective.paidDate || effective.soldDate || formatDateIso()} ${sanitizeFilename(brand)} ${documentLabel} ${order.orderId} ${title}${others.length ? ` + ${others.length} weitere` : ''}.pdf`;
+                const settings = store.get();
+                const filename = buildFilename(settings.filenameParts, {
+                    date: effective.paidDate || effective.soldDate || formatDateIso(),
+                    platform: brand,
+                    id: order.orderId,
+                    type: documentLabel,
+                    title: `${firstTitle}${others.length ? ` + ${others.length} weitere` : ''}`,
+                    titleMax: 160,
+                    partner: effective.role === 'BUYER' ? effective.seller && effective.seller.name : effective.buyer && effective.buyer.name
+                });
                 if (model.receiptPhoto && order.receiptPhoto) {
                     const ext = /png/i.test(order.receiptPhoto.mimeType || '') ? '.png' : '.jpg';
                     bytes = await attachFiles(bytes, [{ bytes: dataUrlToBytes(order.receiptPhoto.dataUrl), filename: `Versandnachweis${ext}`, mimeType: order.receiptPhoto.mimeType, description: 'Versandnachweis – Foto der Sendung' }], filename.replace(/\.pdf$/i, ''));
                 }
-                const settings = store.get();
                 const url = deliverPdf(bytes, filename, settings.deliveryMode, {
                     saveAs: Boolean(settings.invoiceSaveAs),
                     onFallback: (reason) => toast(`⚠️ „Speichern unter“ nicht möglich (${reason}) – normal heruntergeladen. Tampermonkey: @grant GM_download, Download-Modus „Browser-API“, .pdf in der Whitelist.`, { type: 'warn', sticky: true })
@@ -4196,7 +4866,7 @@
                     sticky: true,
                     actions: [
                         { label: '📂 Im Tab öffnen', href: url },
-                        { label: '✏️ Werte ändern & neu erstellen', onClick: async () => { if (config.adapter.orderFromMeta) await createConversationInvoice(); else if (await openOrderEditor(order, '', { settings: store.get() })) await createInvoice(order.orderId); } }
+                        { label: '✏️ Werte ändern & neu erstellen', onClick: async () => { if (config.adapter.orderFromMeta) await createConversationInvoice({ review: true }); else if (await openOrderEditor(order, '', { settings: store.get() })) await createInvoice(order.orderId); } }
                     ]
                 });
                 done.element.title = `Ablagevorschlag: ${invoiceFolderHint(effective, brand)} – klicken zum Schließen`;
@@ -4226,10 +4896,11 @@
         }
 
         /**
-         * Beleg zur geöffneten Konversation (Kleinanzeigen): vorher der Prüfen-Dialog mit allen Feldern und Beleg-Angaben
-         * (Rückmeldung 18.12.2026), dann Bestellung -> Rechnungslayout; gleiche Sendungsnummer = ein Beleg mit mehreren Artikeln.
+         * Beleg zur geöffneten Konversation (Kleinanzeigen): sind alle Angaben für den Beleg vorhanden, entsteht er sofort, sonst erst der
+         * Prüfen-Dialog mit rot markierten Pflichtfeldern (Rückmeldung 20.12.2026); review = Dialog immer, direct = Dialog wurde gerade gespeichert.
+         * Gleiche Sendungsnummer = ein Beleg mit mehreren Artikeln.
          */
-        async function createConversationInvoice() {
+        async function createConversationInvoice({ review = false, direct = false } = {}) {
             const key = config.adapter.getRecordKey ? config.adapter.getRecordKey() : null;
             let record = key ? await dbGet('records', key) : null;
             if (!record || !record.extracted) {
@@ -4239,13 +4910,31 @@
                 if (!record || !record.extracted) return;
             }
             const extraction = storedExtraction(key, record);
-            const edited = await openEditor({ extraction, record, mode: 'invoice' });
-            if (!edited || edited.action !== 'invoice') return;
-            if (edited.orderError) {
-                toast(`❌ Beleg nicht möglich: ${edited.orderError}`, { type: 'error', sticky: true });
-                return;
+            if (!direct) {
+                const state = review ? null : await editorState(extraction, record);
+                const complete = Boolean(state && state.orderCapable && !invoiceMissing(state.invoiceValues, { settings: state.settings }).length);
+                if (complete) {
+                    try {
+                        await saveConversationOrder(state.merged.meta, record, null);
+                    } catch (err) {
+                        toast(`❌ Beleg nicht möglich: ${err.message || err}`, { type: 'error', sticky: true });
+                        return;
+                    }
+                } else {
+                    const edited = await openEditor({ extraction, record, mode: 'invoice' });
+                    if (!edited) return;
+                    if (edited.action !== 'invoice') {
+                        await afterEdit(edited.action);
+                        return;
+                    }
+                    if (edited.orderError) {
+                        toast(`❌ Beleg nicht möglich: ${edited.orderError}`, { type: 'error', sticky: true });
+                        return;
+                    }
+                    record = edited.record;
+                }
             }
-            const meta = mergeRecord(extraction, edited.record).meta;
+            const meta = mergeRecord(extraction, record).meta;
             await prepareBundledConversations(meta, key);
             await createInvoice(String(meta.adId));
         }
@@ -4443,6 +5132,7 @@
                 const periodLabel = v.year && !v.from && !v.to ? v.year : `${dateDe(from)} – ${dateDe(to)}`;
                 const rep = sales ? salesReport(orders, Boolean(v.acquisition)) : purchaseReport(orders);
                 const s = store.get();
+                applyColors();
                 const pdf = await renderPdfBytes(Theme.buildReportDocument({
                     platform: config.platform, brand, scriptLabel, exportedAt: Theme.formatExportTimestamp(new Date()),
                     title: `${brand}-${name} \u2022 ${periodLabel}`, issuer: { name: s.ownFullName, username: s.ownUsername },
@@ -4764,6 +5454,13 @@ ${signature}`;
         afterCutoff,
         cutoffDate,
         cutoffFrom,
+        exportMomentFor,
+        chatDealDates,
+        buildFilename,
+        FILENAME_PARTS,
+        invoiceMissing,
+        matchCategory,
+        layoutField,
         attachmentNames,
         dateAutoDot,
         paypalFee,
